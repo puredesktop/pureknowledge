@@ -18,6 +18,11 @@ import { PALETTE_DARK, PALETTE_LIGHT } from './palette.generated'
 
 const NEUTRAL_LIGHT = `--n-ground: #eef0f2; --n-panel: #f6f7f8; --n-sheet: #ffffff; --n-hover: #eef0f2; --n-selected: #e6e8eb; --n-line: #c8ccd2; --n-fence: #e2e5e8; --n-strong: #8d939b; --n-ink: #14171a; --n-soft: #474c54; --n-faint: #666c75; --n-disabled: #8d939b; --n-text-selection: #d3d7dc; --n-btn-line: #c3c8cf; --n-btn-foot: #a7adb5; --n-zebra: rgb(0 0 0 / 0.025);`
 const NEUTRAL_DARK = `--n-ground: #141414; --n-panel: #212121; --n-sheet: #1c1c1c; --n-hover: #262626; --n-selected: #303030; --n-line: #3a3a3a; --n-fence: #2b2b2b; --n-strong: #6e6e6e; --n-ink: #ededed; --n-soft: #c2c2c2; --n-faint: #9c9c9c; --n-disabled: #7d7d7d; --n-text-selection: #4a4a4a; --n-btn-line: #3a3a3a; --n-btn-foot: #5a5a5a; --n-zebra: rgb(255 255 255 / 0.03);`
+/**
+ * Sepia: the desktop's warm paper in place of white, light theme only. Declared on :root, where --platform-colors-* are
+ * still the desktop's own values; ROLES (on body) then derive the shared variables from these, so nothing refers to itself.
+ */
+const NEUTRAL_SEPIA = `--n-ground: var(--platform-colors-bg, #f4ecd8); --n-panel: var(--platform-colors-surface-subtle, #f7f0e1); --n-sheet: var(--platform-colors-surface, #fcf8ef); --n-hover: var(--platform-colors-surface-hover, #f1e8d4); --n-selected: var(--platform-colors-surface-selected, #eadfc6); --n-line: var(--platform-colors-border, #d9cbaf); --n-fence: var(--platform-colors-divider, #e8dcc4); --n-strong: #a8977a; --n-ink: var(--platform-colors-text, #33260f); --n-soft: var(--platform-colors-text-secondary, #5a4a30); --n-faint: var(--platform-colors-text-muted, #7a6a4f); --n-disabled: #a8977a; --n-text-selection: #e6d6b0; --n-btn-line: #d2c3a5; --n-btn-foot: #b9a888; --n-zebra: rgb(90 60 20 / 0.035);`
 
 /** PureKnowledge's colour on everything the frame draws in the app's colour: the wordmark, the desk dot, the main action. */
 const FRAME = `--app-acc: var(--p-text); --app-bg: var(--n-panel); --app-text: var(--p-deep); --app-block: var(--p-deep); --app-primary-fill: var(--p-text); --pure-chrome-accent: var(--p-text); --pure-chrome-on-accent: var(--p-on-text);`
@@ -208,7 +213,20 @@ export const KnowledgeLook = createGlobalStyle`
     ${FRAME}
   }
   :root:not([data-platform-theme='dark']) { ${PALETTE_LIGHT} ${NEUTRAL_LIGHT} }
+  :root[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']),
+  :root[data-theme='sepia']:not([data-platform-theme='dark']) { ${NEUTRAL_SEPIA} }
   :root body { ${ROLES} }
+  /* Held in a page on the desk's warm paper: the ground under the frame. compact-in-room.css keeps every rule under its
+     attribute, so this one (like its white counterpart there) sits on html itself. Literal, as the held sepia is. */
+  html[data-held-in-room][data-platform-surface-palette='sepia']:not([data-platform-theme='dark']),
+  html[data-held-in-room][data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) body,
+  html[data-held-in-room][data-theme='sepia']:not([data-platform-theme='dark']),
+  html[data-held-in-room][data-theme='sepia']:not([data-platform-theme='dark']) body { background: #fcf8ef; }
+
+  /* The page does not shift sideways when a long page brings its scrollbar, and nothing pushes the window wider. */
+  html { scrollbar-gutter: stable; }
+  html, body { max-width: 100%; overflow-x: clip; }
+  #root { min-width: 0; }
   /* The frame again: the platform names this app's colour on [data-app] too. */
   :root [data-app] { ${FRAME} }
 
@@ -308,5 +326,60 @@ export const KnowledgeLook = createGlobalStyle`
   /* Dots are small squares. */
   :root:root body [class*='AppHeader__HomeDot-'] { border-radius: 1px; }
   :root input[type='checkbox'] { accent-color: var(--p-text); }
+
+  /* A narrow window: bars wrap rather than clip, and a dialog keeps a 12px margin each side. */
+  @media (max-width: 768px) {
+    :root body [role='dialog'],
+    :root body [data-selector='modal'] {
+      box-sizing: border-box;
+      max-width: calc(100vw - 24px);
+    }
+    :root body [data-chrome='toolbar'],
+    :root body [data-editor-toolbar] [role='toolbar'] {
+      flex-wrap: wrap;
+      height: auto;
+      min-height: 36px;
+    }
+  }
+
+  /* A finger, or a narrow window: every control at least 44px to press. Desktop density is untouched, and so is the
+     compact copy held in a page with a mouse (the block below raises it for a finger only). */
+  @media (pointer: coarse), (max-width: 768px) {
+    :root:root body button[class*='Button__StyledButton-']:not([data-pureknowledge-flat], [data-editor-toolbar] *, [data-compact-room] *),
+    :root:root body :is([class*='DocumentSwitcher__SecondaryButton-'], [class*='DocumentSwitcher__PrimaryButton-']):not([data-compact-room] *),
+    :root:root body :is([data-chrome='toolbar-control'], [data-chrome='toolbar-select'], [role='tab']):not([data-compact-room] *) {
+      height: auto;
+      min-height: 44px;
+      padding-inline: 14px;
+    }
+    :root:root body :is(input:not([type='checkbox'], [type='radio'], [type='hidden'], [type='file']), textarea, select):not([data-compact-room] *) {
+      min-height: 44px;
+    }
+    /* 16px at least, so a phone does not zoom in; the page's title keeps its own larger size. */
+    :root:root body :is(input:not([type='checkbox'], [type='radio'], [type='hidden'], [type='file'], [aria-label='Page title']), textarea, select):not([data-compact-room] *) {
+      font-size: max(16px, 1em);
+    }
+    :root:root body input:is([type='checkbox'], [type='radio']) {
+      width: 20px;
+      height: 20px;
+      margin: 0;
+    }
+  }
+
+  /* Held in a page (compact-in-room.css) with a finger: the compact controls grow to 44px to press. With a mouse the
+     28px density stays. Kept here because compact-in-room.css holds only selectors that start from the attribute. */
+  @media (pointer: coarse) {
+    [data-compact-room] [data-compact-part='sheet'] button,
+    [data-compact-room] .knowledge-compact-start-action button,
+    [data-compact-room] .knowledge-compact-back {
+      height: auto;
+      min-height: 44px;
+    }
+    [data-compact-room] .knowledge-compact-search input {
+      height: auto;
+      min-height: 44px;
+      font-size: max(16px, 1em);
+    }
+  }
 
 `

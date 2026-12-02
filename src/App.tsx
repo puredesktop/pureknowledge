@@ -221,7 +221,8 @@ const StyledAppRoot = styled.div`
      over the well in glass and PureBook's grey in White. */
   --pureknowledge-page: var(--platform-colors-elevated, #ffffff);
   --pureknowledge-surround: var(--n-panel, var(--pure-chrome-well));
-  :root:not([data-platform-theme='dark']) & { --pureknowledge-page: #ffffff; }
+  /* White in light; the warm sheet in Sepia (--n-sheet follows the surface palette). */
+  :root:not([data-platform-theme='dark']) & { --pureknowledge-page: var(--n-sheet, #ffffff); }
   --pureknowledge-content-subtle: var(--pure-chrome-well);
   --pureknowledge-content-text: var(--platform-colors-text);
   --pureknowledge-content-muted: var(--pure-chrome-soft);
@@ -281,7 +282,14 @@ const StyledWorkspace = styled.div`
   min-height: 0;
 
   @media (max-width: 760px) {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    /* Stacked: the bar, the pages (a share of the height, scrolling inside), then the page itself. */
+    grid-template-rows: auto minmax(0, 38%) minmax(0, 1fr);
+    grid-auto-rows: minmax(0, 1fr);
+
+    > * {
+      min-width: 0;
+    }
   }
 `
 
@@ -290,6 +298,17 @@ const StyledWorkspace = styled.div`
 const StyledAppHeader = styled(EditorToolbar).attrs({ as: 'header' })`
   grid-column: 1 / -1;
   gap: var(--pureknowledge-space-sm);
+  min-width: 0;
+
+  @media (max-width: 768px) {
+    && {
+      flex-wrap: wrap;
+      height: auto;
+      min-height: 36px;
+      row-gap: 4px;
+      padding-block: 4px;
+    }
+  }
 `
 
 const StyledSpaceMenuWrap = styled.div`
@@ -310,6 +329,8 @@ const StyledSpaceMenuPanel = styled.div`
   left: 0;
   z-index: 8;
   width: 320px;
+  max-width: calc(100vw - 24px);
+  box-sizing: border-box;
   padding: var(--pureknowledge-space-md);
   border: 1px solid var(--pureknowledge-border);
   border-radius: var(--pureknowledge-radius-panel);
@@ -381,6 +402,18 @@ const StyledReviewBadgeCount = styled.span`
 /** A hairline between the pane and the page. */
 const StyledSidebar = styled(AppSidebar)`
   && { border-right: 1px solid var(--pureknowledge-border); }
+
+  /* Stacked over the page in a narrow window: full width, a hairline below instead of beside. */
+  @media (max-width: 760px) {
+    && {
+      width: auto;
+      min-width: 0;
+      max-width: none;
+      min-height: 0;
+      border-right: 0;
+      border-bottom: 1px solid var(--pureknowledge-border);
+    }
+  }
 `
 
 
@@ -763,6 +796,11 @@ const StyledReviewHeader = styled.header`
   box-sizing: border-box;
   min-height: 88px;
   padding: var(--pureknowledge-space-lg) var(--pureknowledge-space-xl);
+
+  @media (max-width: 768px) {
+    padding: var(--pureknowledge-space-md);
+  }
+
   border-bottom: 1px solid var(--pureknowledge-border);
   background: var(--pureknowledge-panel);
 `
@@ -781,6 +819,10 @@ const StyledReviewBody = styled.div`
   min-height: 0;
   overflow: auto;
   padding: var(--pureknowledge-space-xl);
+
+  @media (max-width: 768px) {
+    padding: var(--pureknowledge-space-md);
+  }
 `
 
 const StyledReviewTable = styled.div`
@@ -788,6 +830,15 @@ const StyledReviewTable = styled.div`
   border: 1px solid var(--pureknowledge-border);
   border-radius: var(--pureknowledge-radius-panel);
   background: var(--pureknowledge-panel);
+
+  /* A narrow window: the table keeps its columns and scrolls sideways inside its own frame. */
+  @media (max-width: 768px) {
+    overflow-x: auto;
+
+    > * {
+      min-width: 640px;
+    }
+  }
 `
 
 const StyledReviewRow = styled.div<{ $header?: boolean }>`
@@ -876,6 +927,10 @@ const StyledMainEditor = styled.div`
   padding: 32px 40px 64px;
   background: var(--pureknowledge-surround);
   color: var(--pureknowledge-content-text);
+
+  @media (max-width: 768px) {
+    padding: 16px 12px 48px;
+  }
 `
 
 const StyledContext = styled.aside`
@@ -1013,6 +1068,14 @@ const StyledWikiSurface = styled.article`
   background: var(--pureknowledge-page);
   border-radius: 2px;
   box-shadow: 0 0 0 1px rgb(20 24 30 / 0.05), 0 1px 2px rgb(20 24 30 / 0.06), 0 14px 36px rgb(20 24 30 / 0.08);
+
+  @media (max-width: 768px) {
+    padding: 28px 24px 48px;
+  }
+
+  @media (max-width: 480px) {
+    padding: 20px 16px 40px;
+  }
 `
 
 const StyledPageFooter = styled.footer`

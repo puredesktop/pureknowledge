@@ -348,3 +348,39 @@ html[data-held-in-room] body,
   font-size: 13px;
   font-weight: 500;
 }
+
+/* Sepia: the same one surface on the desk's warm paper, light theme only. Literal values, not --n-*: ui/look.ts derives
+   its sepia --n-* from the platform's --platform-colors-*, so pointing back at them here could make a cycle. The warm
+   ground under a held frame (html and body, not under the attribute) lives in ui/look.ts. */
+:root[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) [data-compact-room],
+:root[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) [data-compact-room] [data-compact-part='sheet'],
+:root[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) [data-compact-room] [data-compact-part='scroller'],
+:root[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) [data-compact-room] [data-editor-toolbar],
+:root[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) [data-compact-room] [data-editor-toolbar] [role='toolbar'],
+:root[data-theme='sepia']:not([data-platform-theme='dark']) [data-compact-room],
+:root[data-theme='sepia']:not([data-platform-theme='dark']) [data-compact-room] [data-compact-part='sheet'],
+:root[data-theme='sepia']:not([data-platform-theme='dark']) [data-compact-room] [data-compact-part='scroller'],
+:root[data-theme='sepia']:not([data-platform-theme='dark']) [data-compact-room] [data-editor-toolbar],
+:root[data-theme='sepia']:not([data-platform-theme='dark']) [data-compact-room] [data-editor-toolbar] [role='toolbar'] {
+  background: #fcf8ef;
+}
+:root[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) [data-compact-room],
+:root[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) [data-compact-room] [data-app='knowledge'],
+:root[data-theme='sepia']:not([data-platform-theme='dark']) [data-compact-room],
+:root[data-theme='sepia']:not([data-platform-theme='dark']) [data-compact-room] [data-app='knowledge'] {
+  --pureknowledge-bg: #fcf8ef;
+  --pureknowledge-well: #fcf8ef;
+  --pureknowledge-panel: #fcf8ef;
+  --pureknowledge-content-bg: #fcf8ef;
+  --pureknowledge-content-subtle: #fcf8ef;
+  --pureknowledge-page: #fcf8ef !important;
+  --pureknowledge-surround: #fcf8ef !important;
+  --pureknowledge-content-text: #33260f;
+  --pureknowledge-text: #33260f;
+  --pureknowledge-content-muted: #5a4a30;
+  --pureknowledge-content-faint: #7a6a4f;
+  --pureknowledge-border: #d9cbaf;
+  --pureknowledge-border-soft: #e8dcc4;
+}
+
+/* The 44px touch measure for a finger lives in ui/look.ts (KnowledgeLook). */
