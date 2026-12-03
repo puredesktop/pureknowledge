@@ -54,8 +54,9 @@ function readinessFrom(status: EmbeddingStatus): KnowledgeMeaningReadiness {
  * the file: two copies reading the same pages would do the work twice and overwrite each other's index. It still asks the
  * model about a question, since a search is not background work. Pages the index does not cover yet are matched by words.
  */
-export function useKnowledgeMeaning(store: KnowledgeStore | null, storePath: string, options: { heldCopy?: boolean } = {}): UseKnowledgeMeaningResult {
+export function useKnowledgeMeaning(store: KnowledgeStore | null, storePath: string, options: { heldCopy?: boolean; disabled?: boolean } = {}): UseKnowledgeMeaningResult {
   const heldCopy = options.heldCopy === true
+  const disabled = options.disabled === true
   const [status, setStatus] = useState<EmbeddingStatus | null>(null)
   const [progress, setProgress] = useState<{ indexed: number; total: number; settled: boolean } | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
@@ -66,12 +67,14 @@ export function useKnowledgeMeaning(store: KnowledgeStore | null, storePath: str
   pagesRef.current = store?.pages ?? []
 
   const checkStatus = useCallback(async () => {
+    if (disabled) return null
     const next = await getEmbeddingStatus()
     setStatus(next)
     return next
-  }, [])
+  }, [disabled])
   const downloading = status?.state === 'downloading'
   useEffect(() => {
+    if (disabled) return
     void checkStatus()
     const timer = setInterval(() => void checkStatus(), downloading ? DOWNLOAD_POLL_MS : STATUS_POLL_MS)
     const onFocus = () => void checkStatus()
@@ -80,7 +83,7 @@ export function useKnowledgeMeaning(store: KnowledgeStore | null, storePath: str
       clearInterval(timer)
       window.removeEventListener('focus', onFocus)
     }
-  }, [checkStatus, downloading])
+  }, [checkStatus, disabled, downloading])
 
   const modelId = status?.available ? status.model?.id : undefined
   const dimensions = status?.model?.dimensions

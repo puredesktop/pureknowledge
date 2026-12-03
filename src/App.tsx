@@ -52,6 +52,7 @@ import {
   Activity,
   ArrowLeft,
   ArrowRight,
+  BookOpen,
   Check,
   ChevronDown,
   ChevronRight,
@@ -64,12 +65,16 @@ import {
   FolderOpen,
   FolderPlus,
   ListCollapse,
+  Moon,
   MoreHorizontal,
   Pencil,
   RotateCcw,
   Search,
   StickyNote,
+  Sun,
+  Table2,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react'
 import { usePlatformBridge } from '@purescience/platform-ui/bridge/react/usePlatformBridge'
@@ -94,6 +99,7 @@ import {
 } from 'react'
 import { usePlatformDeepLink } from '@purescience/platform-ui/bridge/react/usePlatformDeepLink'
 import { createGlobalStyle, styled } from 'styled-components'
+import { fieldLook, segment, segmentGroup } from './ui/look'
 import {
   catalogOpen,
   recordOperation,
@@ -135,7 +141,6 @@ import {
   removeKnowledgeLink,
   renameKnowledgePageWithBacklinks,
   renameKnowledgeSpace,
-  reviewKnowledgeStore,
   rewriteWikiLinksForRename,
   updateKnowledgePage,
 } from './lib/knowledgeStore'
@@ -148,11 +153,39 @@ import {
 } from './lib/sanitizeHtml'
 import { WikiHealthPanel } from './components/WikiHealthPanel'
 import { QuickPageSwitcher } from './components/QuickPageSwitcher'
+import { BasesViewPanel } from './components/BasesViewPanel'
+import { BacklinksPanel } from './components/BacklinksPanel'
+import { ImportModal } from './components/ImportModal'
+import {
+  BASES_STATUS_COLUMNS,
+  BASES_STATUS_LABELS,
+  extractPageProperties,
+  formatPropertyLabel,
+  formatPropertyValue,
+  resolvePageStatus,
+  updatePageFrontmatterProperty,
+  updatePageFrontmatterStatus,
+} from './lib/knowledgeBases'
+import {
+  auditWikiGardener,
+  findBacklinksWithContext,
+  findUnlinkedMentions,
+  insertOrphanLinkInHub,
+  linkUnlinkedMention,
+  removeBrokenWikiLink,
+  type BrokenLinkFinding,
+  type UnlinkedMentionFinding,
+} from './lib/wikiGardener'
+import {
+  importPagesIntoStore,
+  type ImportPreviewItem,
+} from './lib/knowledgeImporter'
 import type {
   KnowledgeAgentChange,
   KnowledgeActivity,
   KnowledgeLink,
   KnowledgePage,
+  KnowledgePageStatus,
   KnowledgeSpace,
   KnowledgeStore,
 } from './lib/knowledgeTypes'
@@ -163,7 +196,7 @@ const HUMAN_ACTIVITY_ACTOR = { type: 'human' as const, name: 'You' }
 /** Sentinel breadcrumb path for the space root (pages use their ids). */
 const SPACE_ROOT_CRUMB = '__space-root__'
 
-type KnowledgeView = 'wiki' | 'agent-review' | 'health'
+type KnowledgeView = 'wiki' | 'bases' | 'agent-review' | 'health'
 type AgentReviewSort = 'newest' | 'agent'
 
 // Scope the compact treatment to this confirmation, including its portal.
@@ -396,6 +429,95 @@ const StyledReviewBadgeCount = styled.span`
   font-family: var(--pureknowledge-font-mono);
   font-size: var(--pure-chrome-meta-size);
   font-weight: 700;
+`
+
+/* Wiki / Bases: the shared segmented look. Both tabs are 600 and the chosen one is an inset outline, so switching
+   never moves a pixel. 26px fits the 36px bar; a finger or a narrow window gets 44px. */
+const StyledViewTabs = styled.nav`
+  ${segmentGroup}
+  flex: none;
+`
+
+const StyledViewTab = styled.button<{ $active: boolean }>`
+  ${segment}
+  height: 26px;
+`
+
+const StyledFrontmatterStrip = styled.div`
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 8px;
+
+  @media (pointer: coarse), (max-width: 768px) {
+    gap: 12px 8px;
+  }
+`
+
+const StyledFrontmatterChip = styled.span`
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  box-sizing: border-box;
+  max-width: 100%;
+  min-height: 22px;
+  padding: 1px 8px;
+  border: 1px solid var(--n-fence);
+  border-radius: 3px;
+  background: var(--n-panel);
+  color: var(--n-ink);
+  font-family: var(--platform-typography-font-family);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+
+  strong {
+    flex: none;
+    color: var(--n-faint);
+    font-weight: 600;
+  }
+`
+
+const StyledFrontmatterRemove = styled.button`
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 0 -4px 0 0;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--n-faint);
+  cursor: pointer;
+
+  &:hover {
+    background: var(--n-hover);
+    color: var(--n-ink);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--p-text);
+    outline-offset: 1px;
+  }
+
+  /* 44px to press; the chip keeps its line by letting the target overhang it. */
+  @media (pointer: coarse), (max-width: 768px) {
+    width: 44px;
+    height: 44px;
+    margin: -11px -10px -11px -6px;
+  }
+`
+
+const StyledFrontmatterSelect = styled.select`
+  ${fieldLook}
+  max-width: 100%;
+  cursor: pointer;
 `
 
 // The platform sidebar: 264 wide, sidebar colour, hairline.
@@ -1953,6 +2075,12 @@ const StyledNavButton = styled.button`
     opacity: 0.35;
     cursor: default;
   }
+
+  /* A finger, or a narrow window: 44px to press, beside the 44px Wiki / Bases tabs. */
+  @media (pointer: coarse), (max-width: 768px) {
+    width: 44px;
+    height: 44px;
+  }
 `
 
 const StyledTagChipButton = styled.button<{ $active?: boolean }>`
@@ -2303,8 +2431,36 @@ export function KnowledgeWorkspace({
 }): React.ReactElement {
   const { store, storePath, loading, saving, error, saveFailed, saveStore, externalNotice } =
     useKnowledgeWorkspace(boot, resourcePath, onResourceHandled)
-  const meaning = useKnowledgeMeaning(store, storePath, { heldCopy: boot.heldCopy })
-  useKnowledgeAgentTools(true, { store, saveStore, storePath, meaning })
+  const meaning = useKnowledgeMeaning(store, storePath, {
+    heldCopy: boot.heldCopy,
+    disabled: boot.standalone,
+  })
+  useKnowledgeAgentTools(!boot.standalone, { store, saveStore, storePath, meaning })
+  const [importModalOpen, setImportModalOpen] = useState(false)
+  const [standaloneTheme, setStandaloneTheme] = useState<'light' | 'dark'>(() => {
+    if (typeof window !== 'undefined' && boot.standalone) {
+      const requested = new URLSearchParams(window.location.search).get('theme')?.toLowerCase()
+      if (requested === 'dark') return 'dark'
+      if (requested === 'light' || requested === 'sepia') return 'light'
+    }
+    return typeof document !== 'undefined' &&
+      document.documentElement.getAttribute('data-platform-theme') === 'dark'
+      ? 'dark'
+      : 'light'
+  })
+  const toggleStandaloneTheme = useCallback(() => {
+    setStandaloneTheme(current => {
+      const next = current === 'dark' ? 'light' : 'dark'
+      if (typeof document !== 'undefined') {
+        if (next === 'dark') {
+          document.documentElement.setAttribute('data-platform-theme', 'dark')
+        } else {
+          document.documentElement.removeAttribute('data-platform-theme')
+        }
+      }
+      return next
+    })
+  }, [])
   const [query, setQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState<GuidanceFilter>('all')
   const [tagFilter, setTagFilter] = useState<string | null>(null)
@@ -2488,12 +2644,37 @@ export function KnowledgeWorkspace({
     if (tagFilter && !allSpaceTags.includes(tagFilter)) setTagFilter(null)
   }, [allSpaceTags, tagFilter])
 
-  const healthFindings = useMemo(
+  const activeSpaceId = activeSpace?.id ?? null
+  const storePages = store?.pages ?? null
+  const storeSpaces = store?.spaces ?? null
+  const gardenerReport = useMemo(() => {
+    if (!storePages || !storeSpaces || !activeSpaceId) {
+      return {
+        unlinkedMentions: [],
+        brokenLinks: [],
+        orphans: [],
+        stalePages: [],
+        duplicateTitles: [],
+        totalCount: 0,
+      }
+    }
+    // Memoized strictly on pages/spaces/activeSpaceId so selecting pages does not re-audit.
+    const auditSnapshot: KnowledgeStore = {
+      schemaVersion: 1,
+      spaces: storeSpaces,
+      pages: storePages,
+      activity: [],
+      activeSpaceId,
+      activePageId: null,
+    }
+    return auditWikiGardener(auditSnapshot, activeSpaceId, Date.now())
+  }, [activeSpaceId, storePages, storeSpaces])
+  const spacePages = useMemo(
     () =>
-      store && activeSpace
-        ? reviewKnowledgeStore(store, activeSpace.id, Date.now())
+      storePages && activeSpaceId
+        ? storePages.filter(page => page.spaceId === activeSpaceId)
         : [],
-    [activeSpace, store],
+    [activeSpaceId, storePages],
   )
 
   // The search box and the searchKnowledge tool share one ranking. Words answer at once; meaning joins when the model
@@ -3012,6 +3193,7 @@ export function KnowledgeWorkspace({
           parentId: source?.kind === 'wiki' ? source.id : rootPageId,
           kind: 'wiki',
           title: trimmed,
+          status: 'draft',
         },
         { actor: HUMAN_ACTIVITY_ACTOR },
       )
@@ -3019,9 +3201,139 @@ export function KnowledgeWorkspace({
       if (ok) {
         setActiveView('wiki')
         if (created) {
-          recordUserOperation('page.create', `Created missing page "${trimmed}" from Wiki Health`)
+          recordUserOperation('page.create', `Created missing page "${trimmed}" from Wiki Gardener`)
         }
       }
+    })
+  }
+
+  const updatePageStatus = (pageId: string, nextStatus: KnowledgePageStatus): void => {
+    let changed = false
+    let pageTitle = ''
+    void mutate(current => {
+      pageTitle = current.pages.find(p => p.id === pageId)?.title ?? pageId
+      const next = updatePageFrontmatterStatus(current, pageId, nextStatus, {
+        actor: HUMAN_ACTIVITY_ACTOR,
+      })
+      changed = next !== current
+      return next
+    }).then(ok => {
+      if (ok && changed) {
+        recordUserOperation(
+          'page.update',
+          `Set status of "${pageTitle}" to ${BASES_STATUS_LABELS[nextStatus]}`,
+        )
+      }
+    })
+  }
+
+  const handleLinkMention = (finding: UnlinkedMentionFinding): void => {
+    let changed = false
+    void mutate(current => {
+      const next = linkUnlinkedMention(current, finding, { actor: HUMAN_ACTIVITY_ACTOR })
+      changed = next !== current
+      return next
+    }).then(ok => {
+      if (ok && changed) {
+        recordUserOperation(
+          'page.update',
+          `Linked mention of "${finding.targetPageTitle}" in "${finding.sourcePageTitle}"`,
+        )
+      }
+    })
+  }
+
+  const handleRemoveBrokenLink = (finding: BrokenLinkFinding): void => {
+    let changed = false
+    void mutate(current => {
+      const next = removeBrokenWikiLink(
+        current,
+        finding.sourcePageId,
+        finding.targetTitle,
+        { actor: HUMAN_ACTIVITY_ACTOR },
+      )
+      changed = next !== current
+      return next
+    }).then(ok => {
+      if (ok && changed) {
+        recordUserOperation(
+          'page.update',
+          `Removed broken link [[${finding.targetTitle}]] from "${finding.sourcePageTitle}"`,
+        )
+      }
+    })
+  }
+
+  const handleLinkOrphanInHub = (orphanPageId: string): void => {
+    const spaceId = activeSpace.id
+    let changed = false
+    let orphanTitle = ''
+    void mutate(current => {
+      orphanTitle = current.pages.find(p => p.id === orphanPageId)?.title ?? orphanPageId
+      const next = insertOrphanLinkInHub(current, spaceId, orphanPageId, {
+        actor: HUMAN_ACTIVITY_ACTOR,
+      })
+      changed = next !== current
+      return next
+    }).then(ok => {
+      if (ok && changed) {
+        recordUserOperation(
+          'page.update',
+          `Linked orphan page "${orphanTitle}" in space Hub`,
+        )
+      }
+    })
+  }
+
+  const handleVerifyStalePage = (pageId: string): void => {
+    let changed = false
+    let pageTitle = ''
+    void mutate(current => {
+      pageTitle = current.pages.find(p => p.id === pageId)?.title ?? pageId
+      const next = updatePageFrontmatterStatus(current, pageId, 'verified', {
+        actor: HUMAN_ACTIVITY_ACTOR,
+        forceRefreshVerification: true,
+      })
+      changed = next !== current
+      return next
+    }).then(ok => {
+      if (ok && changed) {
+        recordUserOperation('page.update', `Verified page "${pageTitle}"`)
+      }
+    })
+  }
+
+  const handleImportPages = (
+    items: ImportPreviewItem[],
+    options: { createSpaceName?: string; preserveFolders: boolean },
+  ): Promise<boolean> => {
+    const spaceId = activeSpace.id
+    let importedCount = 0
+    let createdSpaceName: string | null = null
+    return mutate(current => {
+      const result = importPagesIntoStore(current, spaceId, items, {
+        createSpaceName: options.createSpaceName,
+        preserveFolders: options.preserveFolders,
+        actor: HUMAN_ACTIVITY_ACTOR,
+      })
+      importedCount = result.importedCount
+      createdSpaceName =
+        options.createSpaceName?.trim() && result.spaceId !== spaceId
+          ? options.createSpaceName.trim()
+          : null
+      return result.store
+    }).then(ok => {
+      if (ok && importedCount > 0) {
+        setActiveView('wiki')
+        if (createdSpaceName) {
+          recordUserOperation('space.create', `Created space "${createdSpaceName}"`)
+        }
+        recordUserOperation(
+          'page.import',
+          `Imported ${importedCount} page${importedCount === 1 ? '' : 's'} into PureKnowledge`,
+        )
+      }
+      return ok
     })
   }
 
@@ -3228,6 +3540,28 @@ export function KnowledgeWorkspace({
         >
           <PlatformIcon icon={Search} size={14} strokeWidth={1.8} />
         </StyledNavButton>
+        <StyledViewTabs aria-label="Workspace views">
+          <StyledViewTab
+            type="button"
+            $active={activeView === 'wiki'}
+            aria-current={activeView === 'wiki' ? 'page' : undefined}
+            data-testid="pk-nav-wiki"
+            onClick={() => setActiveView('wiki')}
+          >
+            <PlatformIcon icon={BookOpen} size={13} strokeWidth={1.8} />
+            Wiki
+          </StyledViewTab>
+          <StyledViewTab
+            type="button"
+            $active={activeView === 'bases'}
+            aria-current={activeView === 'bases' ? 'page' : undefined}
+            data-testid="pk-nav-bases"
+            onClick={() => setActiveView('bases')}
+          >
+            <PlatformIcon icon={Table2} size={13} strokeWidth={1.8} />
+            Bases
+          </StyledViewTab>
+        </StyledViewTabs>
         <StyledHeaderSpacer />
         {externalNotice ? (
           <StyledExternalNotice
@@ -3258,18 +3592,46 @@ export function KnowledgeWorkspace({
         ) : null}
         <StyledReviewBadge
           type="button"
+          $active={importModalOpen}
+          aria-label="Import from Obsidian or Notion"
+          data-testid="pk-nav-import"
+          onClick={() => setImportModalOpen(true)}
+        >
+          <PlatformIcon icon={Upload} size={14} strokeWidth={1.8} />
+          Import
+        </StyledReviewBadge>
+        <StyledReviewBadge
+          type="button"
           $active={activeView === 'health'}
-          aria-label="Wiki health"
+          aria-label="Wiki Gardener & Health"
+          data-testid="pk-nav-gardener"
           onClick={() =>
             setActiveView(current => (current === 'health' ? 'wiki' : 'health'))
           }
         >
           <PlatformIcon icon={Activity} size={14} strokeWidth={1.8} />
-          Health
-          {healthFindings.length > 0 && (
-            <StyledReviewBadgeCount>{healthFindings.length}</StyledReviewBadgeCount>
+          Gardener
+          {gardenerReport.totalCount > 0 && (
+            <StyledReviewBadgeCount data-testid="pk-gardener-count">
+              {gardenerReport.totalCount}
+            </StyledReviewBadgeCount>
           )}
         </StyledReviewBadge>
+        {boot.standalone ? (
+          <StyledNavButton
+            type="button"
+            aria-label={standaloneTheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+            title={standaloneTheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+            data-testid="pk-theme-toggle"
+            onClick={toggleStandaloneTheme}
+          >
+            <PlatformIcon
+              icon={standaloneTheme === 'dark' ? Sun : Moon}
+              size={14}
+              strokeWidth={1.8}
+            />
+          </StyledNavButton>
+        ) : null}
         {(spaceAgentChanges.length > 0 ||
           activeView === 'agent-review') && (
           <StyledReviewBadge
@@ -3645,25 +4007,43 @@ export function KnowledgeWorkspace({
         />
       ) : null}
 
-      <KnowledgePageEditor
-        packagePath={storePath}
-        store={store}
+      {activeView === 'bases' && !compact ? (
+        <BasesViewPanel
+          activeSpace={activeSpace}
+          pages={spacePages}
+          onOpenPage={selectPage}
+          onUpdateStatus={updatePageStatus}
+        />
+      ) : (
+        <KnowledgePageEditor
+          packagePath={storePath}
+          store={store}
+          activeSpace={activeSpace}
+          page={activePage}
+          saving={saving}
+          onSelectPage={selectPage}
+          onSave={mutate}
+          onSaveGuidance={saveStore}
+          onDeletePage={deleteTreePage}
+          onSelectTag={tag => {
+            setActiveView('wiki')
+            setTagFilter(current => (current === tag ? null : tag))
+          }}
+          onLinkMention={handleLinkMention}
+          onOpenGardener={() => setActiveView('health')}
+          onUpdateStatus={updatePageStatus}
+          editRequest={editRequest}
+          editToggleNonce={editToggleNonce}
+          compact={compact
+            ? { onBack: () => setCompactPageOpen(false), status: saving ? 'Saving…' : displayError ? '' : 'Saved' }
+            : undefined}
+        />
+      )}
+      <ImportModal
+        open={importModalOpen}
         activeSpace={activeSpace}
-        page={activePage}
-        saving={saving}
-        onSelectPage={selectPage}
-        onSave={mutate}
-        onSaveGuidance={saveStore}
-        onDeletePage={deleteTreePage}
-        onSelectTag={tag => {
-          setActiveView('wiki')
-          setTagFilter(current => (current === tag ? null : tag))
-        }}
-        editRequest={editRequest}
-        editToggleNonce={editToggleNonce}
-        compact={compact
-          ? { onBack: () => setCompactPageOpen(false), status: saving ? 'Saving…' : displayError ? '' : 'Saved' }
-          : undefined}
+        onClose={() => setImportModalOpen(false)}
+        onImport={handleImportPages}
       />
       <QuickPageSwitcher
         open={quickSwitcherOpen}
@@ -3708,16 +4088,20 @@ export function KnowledgeWorkspace({
           />
           <StyledReviewOverlay
             role="dialog"
-            aria-label="Wiki health"
+            aria-label="Wiki Gardener"
           >
             <WikiHealthPanel
               activeSpace={activeSpace}
-              findings={healthFindings}
+              report={gardenerReport}
               onJumpToPage={pageId => {
                 setActiveView('wiki')
                 selectPage(pageId)
               }}
+              onLinkMention={handleLinkMention}
               onCreateMissingPage={createPageFromHealth}
+              onRemoveBrokenLink={handleRemoveBrokenLink}
+              onLinkOrphanInHub={handleLinkOrphanInHub}
+              onVerifyStalePage={handleVerifyStalePage}
               onClose={() => setActiveView('wiki')}
             />
           </StyledReviewOverlay>
@@ -4076,6 +4460,9 @@ interface KnowledgePageEditorProps {
   onSaveGuidance?: (update: KnowledgeStoreUpdate) => void | Promise<void>
   onDeletePage?: (page: KnowledgePage) => void
   onSelectTag?: (tag: string) => void
+  onLinkMention?: (finding: UnlinkedMentionFinding) => void
+  onOpenGardener?: () => void
+  onUpdateStatus?: (pageId: string, status: KnowledgePageStatus) => void
   editRequest: { pageId: string; nonce: number } | null
   editToggleNonce?: number
   /** Held inside a page: the way back to the list, and how saving stands. */
@@ -4133,6 +4520,9 @@ function OpenPageEditor({
     Promise.resolve(onSave(update)).then(() => undefined),
   onDeletePage,
   onSelectTag,
+  onLinkMention,
+  onOpenGardener,
+  onUpdateStatus,
   editRequest,
   editToggleNonce = 0,
   compact,
@@ -4583,9 +4973,21 @@ function OpenPageEditor({
       }))
   }, [activeSpace.rootPageId, page, store])
   const backlinks = useMemo(
-    () => page ? findWikiBacklinks(store, page) : [],
+    () => (page ? findWikiBacklinks(store, page) : []),
     [store, page],
   )
+  const backlinkContexts = useMemo(
+    () => (page ? findBacklinksWithContext(store, page) : []),
+    [store, page],
+  )
+  const pageUnlinkedMentions = useMemo(
+    () => (page ? findUnlinkedMentions(store, page.spaceId, page.id) : []),
+    [store, page],
+  )
+  const pageStatus = useMemo(() => resolvePageStatus(page), [page])
+  const pageProperties = useMemo(() => extractPageProperties(page), [page])
+  const [newPropKey, setNewPropKey] = useState('')
+  const [newPropValue, setNewPropValue] = useState('')
 
   const commitPage = useCallback((): void | Promise<boolean | void> => {
     const pageId = page.id
@@ -5438,6 +5840,19 @@ function OpenPageEditor({
                     ) : null}
                   </StyledChipRow>
                 ) : null}
+                {!compact ? (
+                  <StyledFrontmatterStrip {...compactHide} data-testid="pk-page-frontmatter">
+                    <StyledFrontmatterChip>
+                      <strong>Status</strong> {BASES_STATUS_LABELS[pageStatus]}
+                    </StyledFrontmatterChip>
+                    {Object.entries(pageProperties).map(([key, value]) => (
+                      <StyledFrontmatterChip key={key}>
+                        <strong>{formatPropertyLabel(key)}</strong>{' '}
+                        {formatPropertyValue(value)}
+                      </StyledFrontmatterChip>
+                    ))}
+                  </StyledFrontmatterStrip>
+                ) : null}
                 <StyledWikiRule />
                 {!compact && outlineHeadings.length >= 2 ? (
                   <StyledOutlineNav aria-label="Page outline" {...compactHide}>
@@ -5606,6 +6021,142 @@ function OpenPageEditor({
             {editing ? (
               <StyledPageMetadataPanel {...compactHide}>
                 <PagePlacement page={page} store={store} onChange={parentId=>onSave(current=>updateKnowledgePage(current,page.id,{parentId},{actor:HUMAN_ACTIVITY_ACTOR}))}/>
+                <StyledFieldLabel htmlFor="page-status">Status</StyledFieldLabel>
+                <StyledTagFieldLane>
+                  <StyledFrontmatterSelect
+                    id="page-status"
+                    aria-label="Page workflow status"
+                    value={pageStatus}
+                    onChange={event => {
+                      const nextStatus = event.target.value as KnowledgePageStatus
+                      if (onUpdateStatus) {
+                        onUpdateStatus(page.id, nextStatus)
+                      } else {
+                        onSave(current =>
+                          updatePageFrontmatterStatus(current, page.id, nextStatus, {
+                            actor: HUMAN_ACTIVITY_ACTOR,
+                          }),
+                        )
+                      }
+                    }}
+                  >
+                    {BASES_STATUS_COLUMNS.map(status => (
+                      <option key={status} value={status}>
+                        {BASES_STATUS_LABELS[status]}
+                      </option>
+                    ))}
+                  </StyledFrontmatterSelect>
+                </StyledTagFieldLane>
+                <StyledFieldLabel>Frontmatter properties</StyledFieldLabel>
+                {Object.keys(pageProperties).length > 0 ? (
+                  <StyledFrontmatterStrip style={{ marginTop: 0 }}>
+                    {Object.entries(pageProperties).map(([key, value]) => {
+                      const editable = Object.prototype.hasOwnProperty.call(
+                        page.properties ?? {},
+                        key,
+                      )
+                      return (
+                        <StyledFrontmatterChip
+                          key={key}
+                          title={
+                            editable
+                              ? undefined
+                              : 'Derived from governance or inline frontmatter'
+                          }
+                        >
+                          <strong>{formatPropertyLabel(key)}</strong>{' '}
+                          {formatPropertyValue(value)}
+                          {editable ? (
+                            <StyledFrontmatterRemove
+                              type="button"
+                              aria-label={`Remove property ${key}`}
+                              title={`Remove ${formatPropertyLabel(key)}`}
+                              onClick={() => {
+                                let changed = false
+                                afterSave(
+                                  onSave(current => {
+                                    const next = updatePageFrontmatterProperty(
+                                      current,
+                                      page.id,
+                                      key,
+                                      undefined,
+                                      { actor: HUMAN_ACTIVITY_ACTOR },
+                                    )
+                                    changed = next !== current
+                                    return next
+                                  }),
+                                  () => {
+                                    if (changed) {
+                                      recordUserOperation(
+                                        'page.update',
+                                        `Removed property "${key}" from "${page.title}"`,
+                                      )
+                                    }
+                                  },
+                                )
+                              }}
+                            >
+                              <PlatformIcon icon={X} size={12} strokeWidth={2} />
+                            </StyledFrontmatterRemove>
+                          ) : null}
+                        </StyledFrontmatterChip>
+                      )
+                    })}
+                  </StyledFrontmatterStrip>
+                ) : (
+                  <StyledSubtle>No custom frontmatter properties yet.</StyledSubtle>
+                )}
+                <StyledQuietForm
+                  onSubmit={event => {
+                    event.preventDefault()
+                    if (!newPropKey.trim() || !newPropValue.trim()) return
+                    const key = newPropKey.trim()
+                    const val = newPropValue.trim()
+                    let changed = false
+                    afterSave(
+                      onSave(current => {
+                        const next = updatePageFrontmatterProperty(
+                          current,
+                          page.id,
+                          key,
+                          val,
+                          { actor: HUMAN_ACTIVITY_ACTOR },
+                        )
+                        changed = next !== current
+                        return next
+                      }),
+                      () => {
+                        if (changed) {
+                          recordUserOperation(
+                            'page.update',
+                            `Set property "${key}" on "${page.title}"`,
+                          )
+                        }
+                      },
+                    )
+                    setNewPropKey('')
+                    setNewPropValue('')
+                  }}
+                >
+                  <TextField
+                    value={newPropKey}
+                    placeholder="Property (e.g. owner, priority)"
+                    onChange={event => setNewPropKey(event.target.value)}
+                  />
+                  <TextField
+                    value={newPropValue}
+                    placeholder="Value"
+                    onChange={event => setNewPropValue(event.target.value)}
+                  />
+                  <Button
+                    variant="subtle"
+                    size="sm"
+                    type="submit"
+                    disabled={!newPropKey.trim() || !newPropValue.trim()}
+                  >
+                    Set property
+                  </Button>
+                </StyledQuietForm>
                 <StyledFieldLabel htmlFor="page-tags">Tags</StyledFieldLabel>
                 <StyledTagFieldLane>
                   <TextField
@@ -5704,29 +6255,29 @@ function OpenPageEditor({
                   </StyledWikiLinkGrid>
                 </StyledFooterSection>
               ) : null}
-              {backlinks.length ? (
-                <StyledFooterSection>
-                  <StyledFooterLabel>Backlinks</StyledFooterLabel>
-                  <StyledWikiLinkGrid>
-                    {backlinks.map(backlink => (
-                      <StyledWikiLinkButton
-                        key={backlink.id}
-                        type="button"
-                        onClick={() => onSelectPage(backlink.id)}
-                      >
-                        <span>{backlink.title}</span>
-                        <StyledPageMeta>Links here</StyledPageMeta>
-                      </StyledWikiLinkButton>
-                    ))}
-                  </StyledWikiLinkGrid>
-                </StyledFooterSection>
-              ) : null}
-              {!wikiLinks.length && !backlinks.length ? (
+              {!wikiLinks.length && !backlinks.length && !pageUnlinkedMentions.length ? (
                 <StyledSubtle>
                   No links yet — type [[Page name]] in the body to connect
                   pages.
                 </StyledSubtle>
               ) : null}
+              <BacklinksPanel
+                backlinks={backlinkContexts}
+                unlinkedMentions={pageUnlinkedMentions}
+                onOpenPage={onSelectPage}
+                onLinkMention={finding => {
+                  if (onLinkMention) {
+                    onLinkMention(finding)
+                  } else {
+                    onSave(current =>
+                      linkUnlinkedMention(current, finding, {
+                        actor: HUMAN_ACTIVITY_ACTOR,
+                      }),
+                    )
+                  }
+                }}
+                onOpenGardener={onOpenGardener}
+              />
             </StyledPageFooter>
           </StyledWikiSurface>
         </StyledMainEditor>
@@ -6012,10 +6563,68 @@ function KnowledgeLinkRow({
   )
 }
 
+function isStandaloneBrowserMode(): boolean {
+  return typeof window !== 'undefined' && window.parent === window
+}
+
 export function App(): React.ReactElement {
-  const { error: bridgeError, ready, meta } = usePlatformBridge()
+  const standalone = isStandaloneBrowserMode()
   const compact = useCompactInRoom()
   const compactFrame = compact ? { 'data-compact-room': '' } : undefined
+
+  useEffect(() => {
+    if (!standalone || typeof window === 'undefined') return
+    const params = new URLSearchParams(window.location.search)
+    const themeParam = params.get('theme')?.toLowerCase()
+    if (themeParam === 'dark') {
+      document.documentElement.setAttribute('data-platform-theme', 'dark')
+      document.documentElement.removeAttribute('data-platform-surface-palette')
+    } else if (themeParam === 'sepia') {
+      document.documentElement.removeAttribute('data-platform-theme')
+      document.documentElement.setAttribute('data-platform-surface-palette', 'sepia')
+    } else if (themeParam === 'light') {
+      document.documentElement.removeAttribute('data-platform-theme')
+      document.documentElement.removeAttribute('data-platform-surface-palette')
+    }
+  }, [standalone])
+
+  const standaloneBoot = useMemo<KnowledgeBootState>(
+    () => ({
+      standalone: true,
+      prefs: { workingDirectory: '/standalone', theme: 'light' },
+      appSettings: { storePath: '/standalone/research-lab.knowledge' },
+      organisation: null,
+      heldCopy: false,
+    }),
+    [],
+  )
+
+  if (standalone) {
+    return (
+      <AppFrame {...compactFrame}>
+        <AppShell>
+          <KnowledgeWorkspace
+            boot={standaloneBoot}
+            resourcePath={null}
+            onResourceHandled={() => undefined}
+            compact={compact}
+          />
+        </AppShell>
+      </AppFrame>
+    )
+  }
+
+  return <DesktopHostedApp compact={compact} compactFrame={compactFrame} />
+}
+
+function DesktopHostedApp({
+  compact,
+  compactFrame,
+}: {
+  compact: boolean
+  compactFrame: { 'data-compact-room': string } | undefined
+}): React.ReactElement {
+  const { error: bridgeError, ready, meta } = usePlatformBridge()
   const { boot, bootError, booting, retry } = usePureKnowledgeBoot(ready)
   const { resource: viewportResource, clearResource } =
     usePlatformViewportResource(ready, meta)

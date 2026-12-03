@@ -60,6 +60,12 @@ import {
   type KnowledgeIndexFile,
 } from '../lib/knowledgePages'
 import { KNOWLEDGE_APP_SLUG } from '../constants'
+import {
+  STANDALONE_STORAGE_KEY,
+  loadStandaloneStore,
+  readPersistedStandaloneStore,
+  saveStandaloneStore,
+} from '../lib/standaloneDemo'
 import { KNOWLEDGE_SEARCH_INDEX_FILE, validateOrganisationLibrary } from '../lib/organisationKnowledge.mjs'
 import { withKnowledgeWriter } from '../bridge/writerLease'
 import {
@@ -568,6 +574,158 @@ async function readKnowledgePagesLayout(
   }
 }
 
+/**
+ * Reconcile a standalone browser save against the latest localStorage snapshot
+ * so concurrent tabs never overwrite each other's edits and conflicting edits
+ * are preserved as kept copies.
+ */
+function reconcileStandaloneStore(
+  durable: KnowledgeStore,
+  mine: KnowledgeStore,
+  persisted: KnowledgeStore | null,
+): { store: KnowledgeStore; notices: string[]; changedContent: boolean } {
+  const baseById = new Map(durable.pages.map(page => [page.id, page]))
+  const mineById = new Map(mine.pages.map(page => [page.id, page]))
+  const changed = mine.pages.filter(page => baseById.get(page.id) !== page)
+  const removed = durable.pages.filter(page => !mineById.has(page.id))
+  const spacesChanged = durable.spaces !== mine.spaces
+  const activityChanged = durable.activity !== mine.activity
+  const proposalsChanged = (durable.agentChanges ?? []) !== (mine.agentChanges ?? [])
+  const changedContent =
+    changed.length > 0 ||
+    removed.length > 0 ||
+    spacesChanged ||
+    activityChanged ||
+    proposalsChanged
+
+  if (!persisted) {
+    return { store: mine, notices: [], changedContent }
+  }
+
+  // Pure navigation (only activeSpaceId / activePageId changed): keep the latest
+  // persisted pages/spaces from other tabs untouched while keeping local selection.
+  if (!changedContent) {
+    const validSpaceId = persisted.spaces.some(s => s.id === mine.activeSpaceId)
+      ? mine.activeSpaceId
+      : persisted.activeSpaceId
+    const validPageId =
+      mine.activePageId && persisted.pages.some(p => p.id === mine.activePageId)
+        ? mine.activePageId
+        : persisted.pages.find(p => p.spaceId === validSpaceId)?.id ?? null
+    return {
+      store: {
+        ...persisted,
+        activeSpaceId: validSpaceId,
+        activePageId: validPageId,
+      },
+      notices: [],
+      changedContent: false,
+    }
+  }
+
+  const persistedById = new Map(persisted.pages.map(page => [page.id, page]))
+  const settled = new Map(persisted.pages.map(page => [page.id, page]))
+  const kept: Array<{ from: KnowledgePage; body: string; deleted: boolean }> = []
+  const at = new Date().toISOString()
+
+  for (const myPage of changed) {
+    const outcome = resolvePageSave({
+      base: baseById.get(myPage.id),
+      mine: myPage,
+      disk: persistedById.get(myPage.id) ?? null,
+    })
+    if (outcome.keep !== undefined) {
+      kept.push({
+        from: myPage,
+        body: outcome.keep,
+        deleted: outcome.kind === 'gone',
+      })
+    }
+    if (outcome.kind === 'gone') {
+      settled.delete(myPage.id)
+    } else {
+      settled.set(myPage.id, outcome.page)
+    }
+  }
+
+  for (const base of removed) {
+    const disk = persistedById.get(base.id)
+    if (disk && disk.body.trim() !== base.body.trim()) {
+      kept.push({ from: disk, body: disk.body, deleted: true })
+    }
+    settled.delete(base.id)
+  }
+
+  const spaces = spacesChanged
+    ? mergeSpaces(durable.spaces, mine.spaces, persisted.spaces)
+    : persisted.spaces
+
+  const pageIds = new Set(settled.keys())
+  const keptPages = kept.map(({ from, body }) =>
+    keptKnowledgePage({
+      from,
+      body,
+      at,
+      id: `page-${crypto.randomUUID()}`,
+      parentId:
+        from.parentId && pageIds.has(from.parentId)
+          ? from.parentId
+          : spaces.find(space => space.id === from.spaceId)?.rootPageId ?? null,
+    }),
+  )
+
+  const seenIds = new Set<string>()
+  const orderedPages: KnowledgePage[] = [...keptPages]
+  for (const kp of keptPages) seenIds.add(kp.id)
+  for (const p of mine.pages) {
+    const s = settled.get(p.id)
+    if (s && !seenIds.has(s.id)) {
+      orderedPages.push(s)
+      seenIds.add(s.id)
+    }
+  }
+  for (const p of persisted.pages) {
+    const s = settled.get(p.id)
+    if (s && !seenIds.has(s.id)) {
+      orderedPages.push(s)
+      seenIds.add(s.id)
+    }
+  }
+
+  const activeSpaceId = spaces.some(s => s.id === mine.activeSpaceId)
+    ? mine.activeSpaceId
+    : spaces[0]?.id ?? persisted.activeSpaceId
+  const activePageId =
+    mine.activePageId && seenIds.has(mine.activePageId)
+      ? mine.activePageId
+      : orderedPages.find(p => p.spaceId === activeSpaceId)?.id ?? null
+
+  const activity = mergeActivity(mine.activity, persisted.activity)
+  const agentChanges = mergeProposals(
+    mine.agentChanges ?? [],
+    persisted.agentChanges ?? [],
+  )
+
+  return {
+    store: {
+      ...mine,
+      spaces,
+      pages: orderedPages,
+      activity,
+      agentChanges,
+      activeSpaceId,
+      activePageId,
+    },
+    notices: kept.map(({ from, deleted }) => {
+      const title = keptPageTitle(from.title, at)
+      return deleted
+        ? `“${from.title}” was deleted in another tab. The words it still held are kept as “${title}”.`
+        : `“${from.title}” was changed in another tab too. The older words are kept as “${title}”.`
+    }),
+    changedContent: true,
+  }
+}
+
 export function useKnowledgeWorkspace(
   boot: KnowledgeBootState,
   resourcePath: string | null = null,
@@ -592,8 +750,11 @@ export function useKnowledgeWorkspace(
   }, [boot.appSettings.storePath, boot.prefs.workingDirectory, boot.organisation, resourcePath])
   const storePath = packagePath
   const heldCopy = boot.heldCopy === true
-  const [store, setStore] = useState<KnowledgeStore | null>(null)
-  const [loading, setLoading] = useState(true)
+  const standalone = boot.standalone === true
+  const [store, setStore] = useState<KnowledgeStore | null>(() =>
+    standalone ? loadStandaloneStore() : null,
+  )
+  const [loading, setLoading] = useState(!standalone)
   const [saving, setSaving] = useState(false)
   const [saveFailed, setSaveFailed] = useState(false)
   const [error, setError] = useState<Error | null>(null)
@@ -646,6 +807,15 @@ export function useKnowledgeWorkspace(
   }, [heldCopy, importFilePath])
 
   useEffect(() => {
+    if (standalone) {
+      const initial = workspace.local ?? loadStandaloneStore()
+      workspace.local = initial
+      workspace.durable = initial
+      setStore(initial)
+      setLoading(false)
+      setError(null)
+      return
+    }
     let cancelled = false
 
     async function loadStore(): Promise<void> {
@@ -746,7 +916,7 @@ export function useKnowledgeWorkspace(
     return () => {
       cancelled = true
     }
-  }, [boot.prefs.workingDirectory, heldCopy, packagePath, workspace])
+  }, [boot.prefs.workingDirectory, heldCopy, packagePath, standalone, workspace])
 
   /**
    * Re-read the package after another instance's write and fold it into
@@ -838,7 +1008,7 @@ export function useKnowledgeWorkspace(
   // Other instances can write this package. Coalesce its multi-file writes;
   // the shell bus already excludes writes from this instance.
   useEffect(() => {
-    if (loading) return
+    if (loading || standalone) return
     let timer: number | null = null
     const unsubscribe = onPlatformDocumentsChanged(change => {
       if (change.kind !== 'content') return
@@ -856,9 +1026,31 @@ export function useKnowledgeWorkspace(
     }
   }, [loading, packagePath, reloadFromDisk])
 
+  // Standalone browser mode: listen for edits persisted by other tabs on the same origin.
+  useEffect(() => {
+    if (!standalone) return
+    const onStorage = (event: StorageEvent): void => {
+      if (event.key !== STANDALONE_STORAGE_KEY) return
+      const incoming = readPersistedStandaloneStore()
+      if (!incoming || workspaceRef.current !== workspace || !workspace.local) return
+      const merged = mergeExternalKnowledgeStore(
+        workspace.local,
+        incoming,
+        workspace.durable,
+      )
+      workspace.durable = incoming
+      workspace.local = merged.store
+      setStore(merged.store)
+      const notice = describeExternalReload(merged)
+      if (notice) setExternalNotice(notice)
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [standalone, workspace])
+
   // A copy held in a room hears no change events: it looks, on an interval and when the person comes to it.
   useEffect(() => {
-    if (loading || !heldCopy) return
+    if (loading || !heldCopy || standalone) return
     const look = async (): Promise<void> => {
       const signature = await packageSignature(packagePath).catch(() => null)
       if (signature === null || signature === workspace.signature) return
@@ -899,6 +1091,43 @@ export function useKnowledgeWorkspace(
             : new Error(String(updaterError))
         if (workspaceRef.current === workspace) setError(err)
         throw err
+      }
+      if (standalone) {
+        const persisted = readPersistedStandaloneStore()
+        const reconciled = reconcileStandaloneStore(
+          workspace.durable ?? workspace.local,
+          nextStore,
+          persisted,
+        )
+        // Persist content changes (or initialize storage if empty). Pure navigation
+        // reconciles with persisted data without clobbering another tab's edits.
+        if (reconciled.changedContent || !persisted) {
+          try {
+            saveStandaloneStore(reconciled.store)
+          } catch (saveError) {
+            const err =
+              saveError instanceof Error
+                ? saveError
+                : new Error(String(saveError))
+            if (workspaceRef.current === workspace) {
+              setError(err)
+              setSaveFailed(true)
+              setSaving(false)
+            }
+            throw err
+          }
+        }
+        workspace.local = reconciled.store
+        workspace.durable = reconciled.store
+        ++workspace.revision
+        setStore(reconciled.store)
+        if (reconciled.notices.length) {
+          setExternalNotice(reconciled.notices.join(' '))
+        }
+        setError(null)
+        setSaveFailed(false)
+        setSaving(false)
+        return
       }
       workspace.local = nextStore
       ++workspace.revision
@@ -954,7 +1183,7 @@ export function useKnowledgeWorkspace(
         if (workspaceRef.current === workspace) setSaving(workspace.pending > 0)
       }
     },
-    [heldCopy, packagePath, reloadFromDisk, workspace],
+    [heldCopy, packagePath, reloadFromDisk, standalone, workspace],
   )
   saveStoreRef.current = saveStore
 

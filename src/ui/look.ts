@@ -204,6 +204,131 @@ export const selectedRow = css`
 `
 
 
+/** A finger, or a narrow window: at least 44px to press. Desktop density is untouched. */
+export const pressable = css`
+  @media (pointer: coarse), (max-width: 768px) {
+    min-height: 44px;
+  }
+`
+
+/**
+ * A row of modes (Wiki / Bases, List / Table / Cards / Kanban, Files / Paste): one hairline box, square segments.
+ * Every segment is 600 whether chosen or not, and the chosen look is an inset outline, so switching never moves a thing.
+ */
+export const segmentGroup = css`
+  display: inline-flex;
+  align-items: stretch;
+  box-sizing: border-box;
+  max-width: 100%;
+  border: 1px solid var(--n-line);
+  border-radius: 3px;
+  background: var(--n-sheet);
+  overflow: hidden;
+`
+
+export const segment = css<{ $active: boolean }>`
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  box-sizing: border-box;
+  height: 28px;
+  margin: 0;
+  padding: 0 10px;
+  border: 0;
+  border-right: 1px solid var(--n-line);
+  border-radius: 0;
+  background: ${({ $active }) => ($active ? 'var(--p-chosen)' : 'transparent')};
+  box-shadow: ${({ $active }) => ($active ? 'var(--p-chosen-edge)' : 'none')};
+  color: ${({ $active }) => ($active ? 'var(--n-ink)' : 'var(--n-soft)')};
+  font-family: var(--platform-typography-font-family);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+
+  &:last-child { border-right: 0; }
+  &:hover { background: ${({ $active }) => ($active ? 'var(--p-chosen)' : 'var(--n-hover)')}; color: var(--n-ink); }
+  &:focus-visible { outline: 2px solid var(--p-text); outline-offset: -2px; }
+
+  @media (pointer: coarse), (max-width: 768px) {
+    height: auto;
+    min-height: 44px;
+    padding-inline: 14px;
+  }
+`
+
+/** A field or a native menu: a hairline box on the sheet, the platform sans, the app's colour only on focus. */
+export const fieldLook = css`
+  box-sizing: border-box;
+  height: 28px;
+  min-width: 0;
+  padding: 0 8px;
+  border: 1px solid var(--n-line);
+  border-radius: 3px;
+  background: var(--n-sheet);
+  color: var(--n-ink);
+  font-family: var(--platform-typography-font-family);
+  font-size: 12.5px;
+
+  &::placeholder { color: var(--n-faint); }
+  &:hover:not(:disabled):not(:focus) { border-color: var(--n-strong); }
+  &:focus-visible { outline: 2px solid var(--p-text); outline-offset: -1px; border-color: var(--p-text); }
+
+  @media (pointer: coarse), (max-width: 768px) {
+    height: auto;
+    min-height: 44px;
+  }
+`
+
+/** A section's name: small capitals in the platform sans, soft ink. */
+export const sectionLabel = css`
+  font-family: var(--platform-typography-font-family);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: var(--pure-chrome-label-tracking, 0.05em);
+  line-height: 1.2;
+  text-transform: uppercase;
+  color: var(--n-soft);
+`
+
+/** The system colour of a page's workflow status: draft is working (blue), review needs you (amber), verified is done (green), archived is grey. */
+export function statusMarkColor(status: string): string {
+  switch (status) {
+    case 'verified': return 'var(--p-done-mark)'
+    case 'review': return 'var(--b-amber)'
+    case 'archived': return 'var(--p-idle-mark)'
+    default: return 'var(--p-working-mark)'
+  }
+}
+
+/** A status label: its word in ink with a small solid square of its system colour. A status always keeps its word. */
+export const statusLabel = css<{ $status: string }>`
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  box-sizing: border-box;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--n-line);
+  border-radius: 3px;
+  background: var(--n-sheet);
+  color: var(--n-ink);
+  font-family: var(--platform-typography-font-family);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+
+  &::before {
+    content: '';
+    flex: none;
+    width: 7px;
+    height: 7px;
+    background: ${({ $status }) => statusMarkColor($status)};
+  }
+`
+
 export const KnowledgeLook = createGlobalStyle`
   :root {
     ${PALETTE_DARK} ${NEUTRAL_DARK}
@@ -325,7 +450,10 @@ export const KnowledgeLook = createGlobalStyle`
   }
   /* Dots are small squares. */
   :root:root body [class*='AppHeader__HomeDot-'] { border-radius: 1px; }
-  :root input[type='checkbox'] { accent-color: var(--p-text); }
+  :root input:is([type='checkbox'], [type='radio']) { accent-color: var(--p-text); }
+  /* Native menus and fields open in the theme's own colours, not a white list on a dark sheet. */
+  :root:not([data-platform-theme='dark']) body :is(select, input, textarea):not([data-compact-room] *) { color-scheme: light; }
+  :root[data-platform-theme='dark'] body :is(select, input, textarea):not([data-compact-room] *) { color-scheme: dark; }
 
   /* A narrow window: bars wrap rather than clip, and a dialog keeps a 12px margin each side. */
   @media (max-width: 768px) {
