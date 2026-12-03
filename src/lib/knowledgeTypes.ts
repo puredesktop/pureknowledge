@@ -1,4 +1,6 @@
 export type KnowledgePageKind = 'wiki' | 'note'
+export type KnowledgePageStatus = 'draft' | 'review' | 'verified' | 'archived'
+export type KnowledgePropertyValue = string | number | boolean | string[]
 
 export interface KnowledgeSpace {
   id: string
@@ -49,6 +51,8 @@ export interface KnowledgePage {
   createdAt: string
   updatedAt: string
   guidanceStatus?: GuidanceStatus
+  status?: KnowledgePageStatus
+  properties?: Record<string, KnowledgePropertyValue>
   lastChecked?: KnowledgeCheck
   replacementPageId?: string | null
   promotedAt?: string
@@ -149,6 +153,9 @@ export interface CreatePageInput {
   title: string
   body?: string
   tags?: string[]
+  aliases?: string[]
+  status?: KnowledgePageStatus
+  properties?: Record<string, KnowledgePropertyValue>
 }
 
 export interface CreateSpaceInput {

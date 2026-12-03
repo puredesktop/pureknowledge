@@ -60,6 +60,7 @@ import {
   type KnowledgeIndexFile,
 } from '../lib/knowledgePages'
 import { KNOWLEDGE_APP_SLUG } from '../constants'
+import { loadStandaloneStore, saveStandaloneStore } from '../lib/standaloneDemo'
 import { KNOWLEDGE_SEARCH_INDEX_FILE, validateOrganisationLibrary } from '../lib/organisationKnowledge.mjs'
 import { withKnowledgeWriter } from '../bridge/writerLease'
 import {
@@ -592,8 +593,11 @@ export function useKnowledgeWorkspace(
   }, [boot.appSettings.storePath, boot.prefs.workingDirectory, boot.organisation, resourcePath])
   const storePath = packagePath
   const heldCopy = boot.heldCopy === true
-  const [store, setStore] = useState<KnowledgeStore | null>(null)
-  const [loading, setLoading] = useState(true)
+  const standalone = boot.standalone === true
+  const [store, setStore] = useState<KnowledgeStore | null>(() =>
+    standalone ? loadStandaloneStore() : null,
+  )
+  const [loading, setLoading] = useState(!standalone)
   const [saving, setSaving] = useState(false)
   const [saveFailed, setSaveFailed] = useState(false)
   const [error, setError] = useState<Error | null>(null)
@@ -646,6 +650,15 @@ export function useKnowledgeWorkspace(
   }, [heldCopy, importFilePath])
 
   useEffect(() => {
+    if (standalone) {
+      const initial = workspace.local ?? loadStandaloneStore()
+      workspace.local = initial
+      workspace.durable = initial
+      setStore(initial)
+      setLoading(false)
+      setError(null)
+      return
+    }
     let cancelled = false
 
     async function loadStore(): Promise<void> {
@@ -746,7 +759,7 @@ export function useKnowledgeWorkspace(
     return () => {
       cancelled = true
     }
-  }, [boot.prefs.workingDirectory, heldCopy, packagePath, workspace])
+  }, [boot.prefs.workingDirectory, heldCopy, packagePath, standalone, workspace])
 
   /**
    * Re-read the package after another instance's write and fold it into
@@ -838,7 +851,7 @@ export function useKnowledgeWorkspace(
   // Other instances can write this package. Coalesce its multi-file writes;
   // the shell bus already excludes writes from this instance.
   useEffect(() => {
-    if (loading) return
+    if (loading || standalone) return
     let timer: number | null = null
     const unsubscribe = onPlatformDocumentsChanged(change => {
       if (change.kind !== 'content') return
@@ -858,7 +871,7 @@ export function useKnowledgeWorkspace(
 
   // A copy held in a room hears no change events: it looks, on an interval and when the person comes to it.
   useEffect(() => {
-    if (loading || !heldCopy) return
+    if (loading || !heldCopy || standalone) return
     const look = async (): Promise<void> => {
       const signature = await packageSignature(packagePath).catch(() => null)
       if (signature === null || signature === workspace.signature) return
@@ -902,6 +915,15 @@ export function useKnowledgeWorkspace(
       }
       workspace.local = nextStore
       ++workspace.revision
+      if (standalone) {
+        workspace.durable = nextStore
+        setStore(nextStore)
+        saveStandaloneStore(nextStore)
+        setError(null)
+        setSaveFailed(false)
+        setSaving(false)
+        return
+      }
       ++workspace.pending
       setStore(nextStore)
       setSaving(true)
@@ -954,7 +976,7 @@ export function useKnowledgeWorkspace(
         if (workspaceRef.current === workspace) setSaving(workspace.pending > 0)
       }
     },
-    [heldCopy, packagePath, reloadFromDisk, workspace],
+    [heldCopy, packagePath, reloadFromDisk, standalone, workspace],
   )
   saveStoreRef.current = saveStore
 

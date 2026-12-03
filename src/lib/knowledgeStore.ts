@@ -562,6 +562,10 @@ export function createKnowledgePage(
   const at = now()
   const page: KnowledgePage = {
     ...(input.tags?.includes('policy') || store.pages.find(p => p.id === input.parentId)?.tags.includes('policy-directory') ? { governance: { category: 'policy' as const } } : {}),
+    ...(input.status ? { status: input.status } : {}),
+    ...(input.properties && Object.keys(input.properties).length > 0
+      ? { properties: { ...input.properties } }
+      : {}),
     id: createId('page'),
     spaceId: input.spaceId,
     parentId: input.parentId ?? null,
@@ -571,7 +575,7 @@ export function createKnowledgePage(
     body: input.body?.trim() ?? '',
     tags: input.tags ?? [],
     links: [],
-    aliases: [],
+    aliases: input.aliases ? [...input.aliases] : [],
     createdAt: at,
     updatedAt: at,
   }
@@ -599,7 +603,7 @@ export function updateKnowledgePage(
   patch: Partial<
     Pick<
       KnowledgePage,
-      'title' | 'body' | 'tags' | 'kind' | 'parentId' | 'governance' | 'aliases' | 'links'
+      'title' | 'body' | 'tags' | 'kind' | 'parentId' | 'governance' | 'aliases' | 'links' | 'status' | 'properties'
     >
   > & GuidancePatch,
   options: KnowledgeMutationOptions = {},
@@ -613,6 +617,8 @@ export function updateKnowledgePage(
   const aliases = patch.aliases ?? page.aliases
   const links = patch.links ?? page.links
   const kind = patch.kind ?? page.kind
+  const status = patch.status === undefined ? page.status : patch.status
+  const properties = patch.properties === undefined ? page.properties : patch.properties
   const parentId = patch.parentId === undefined ? page.parentId : patch.parentId
   const governance = patch.governance ?? page.governance ?? (store.pages.find(p=>p.id===parentId)?.tags.includes('policy-directory') ? {category:'policy' as const} : undefined)
   const isSpaceRoot = store.spaces.some(space => space.rootPageId === pageId)
@@ -634,11 +640,16 @@ export function updateKnowledgePage(
     (aliases ?? []).every((alias, index) => alias === (page.aliases ?? [])[index])
   const sameLinks =
     links === page.links || JSON.stringify(links) === JSON.stringify(page.links)
+  const sameProperties =
+    properties === page.properties ||
+    JSON.stringify(properties ?? {}) === JSON.stringify(page.properties ?? {})
 
   if (
     (patch.guidanceStatus === undefined || (patch.guidanceStatus ?? undefined) === page.guidanceStatus) &&
     (patch.replacementPageId === undefined || patch.replacementPageId === page.replacementPageId) &&
     (patch.lastChecked === undefined || JSON.stringify(patch.lastChecked ?? undefined) === JSON.stringify(page.lastChecked)) &&
+    status === page.status &&
+    sameProperties &&
     title === page.title &&
     body === page.body &&
     kind === page.kind &&
@@ -660,6 +671,8 @@ export function updateKnowledgePage(
     ...(lastChecked === undefined ? {} : { lastChecked: lastChecked ?? undefined }),
     ...(replacementPageId === undefined ? {} : { replacementPageId }),
     ...(governance ? {governance} : {}),
+    ...(status !== undefined ? { status } : {}),
+    ...(properties !== undefined ? { properties } : {}),
     title,
     body,
     tags,
