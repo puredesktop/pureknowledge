@@ -78,13 +78,52 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+/** Detect a leading valid YAML/JSON frontmatter block and return its end offset, or 0 if absent. */
+function findLeadingFrontmatterEnd(body: string): number {
+  const openMatch = /^---[ \t]*\r?\n/.exec(body)
+  if (!openMatch) return 0
+  const afterOpen = openMatch[0].length
+  const closeMatch = /\r?\n---[ \t]*(?:\r?\n|$)/.exec(body.slice(afterOpen))
+  if (!closeMatch) return 0
+  const block = body.slice(afterOpen, afterOpen + closeMatch.index)
+  const trimmed = block.trim()
+  if (!trimmed) return 0
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return afterOpen + closeMatch.index + closeMatch[0].length
+      }
+    } catch {
+      return 0
+    }
+  }
+  let keys = 0
+  let inList = false
+  for (const rawLine of block.split(/\r?\n/)) {
+    const t = rawLine.trim()
+    if (!t || t.startsWith('#')) continue
+    if (/^-\s+.+$/.test(t) && inList) continue
+    const kv = /^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/.exec(rawLine)
+    if (!kv) return 0
+    keys += 1
+    inList = !kv[2]!.trim()
+  }
+  return keys > 0 ? afterOpen + closeMatch.index + closeMatch[0].length : 0
+}
+
 /**
  * Compute character ranges in `body` that should NOT be searched or rewritten
- * for unlinked mentions: fenced code blocks, inline code spans, existing
- * [[wikilinks]], markdown links/images [text](url), and markdown heading lines.
+ * for unlinked mentions: leading frontmatter, fenced code blocks, inline code
+ * spans, existing [[wikilinks]], markdown links/images [text](url), and
+ * markdown heading lines.
  */
 function findExcludedSpans(body: string): TextSpan[] {
   const spans: TextSpan[] = []
+  const fmEnd = findLeadingFrontmatterEnd(body)
+  if (fmEnd > 0) {
+    spans.push({ start: 0, end: fmEnd })
+  }
   const lines = body.split('\n')
   let offset = 0
   let fenceChar: '`' | '~' | null = null

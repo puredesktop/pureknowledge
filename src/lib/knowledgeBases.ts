@@ -121,6 +121,8 @@ export function resolvePageStatus(page: KnowledgePage): KnowledgePageStatus {
   if (isKnowledgePageStatus(page.status)) return page.status
   const fromProp = normalizeStatusValue(page.properties?.status)
   if (fromProp) return fromProp
+  const fromInline = normalizeStatusValue(parseInlineFrontmatterRaw(page.body).status)
+  if (fromInline) return fromInline
   if (page.governance?.archived || page.guidanceStatus === 'retired') {
     return 'archived'
   }
@@ -130,8 +132,8 @@ export function resolvePageStatus(page: KnowledgePage): KnowledgePageStatus {
   return 'draft'
 }
 
-/** Parse a lightweight inline YAML frontmatter block if present at the top of body. */
-function parseInlineBodyFrontmatter(body: string): Record<string, KnowledgePropertyValue> {
+/** Parse a lightweight inline YAML/JSON frontmatter block if present at the top of body (including reserved keys like status). */
+function parseInlineFrontmatterRaw(body: string): Record<string, unknown> {
   const normalized = body.replace(/\r\n/g, '\n')
   if (!normalized.startsWith('---\n')) return {}
   const closeIdx = normalized.indexOf('\n---\n', 4)
@@ -140,26 +142,29 @@ function parseInlineBodyFrontmatter(body: string): Record<string, KnowledgePrope
   if (!rawBlock) return {}
   if (rawBlock.startsWith('{')) {
     try {
-      const parsed = JSON.parse(rawBlock) as Record<string, unknown>
-      return sanitizePropertyRecord(parsed)
+      const parsed = JSON.parse(rawBlock) as unknown
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {}
     } catch {
       return {}
     }
   }
-  const result: Record<string, KnowledgePropertyValue> = {}
+  const result: Record<string, unknown> = {}
   for (const line of rawBlock.split('\n')) {
-    const match = /^([A-Za-z0-9_.-]+)\s*:\s*(.+)$/.exec(line.trim())
-    if (!match) continue
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const match = /^([A-Za-z0-9_.-]+)\s*:\s*(.+)$/.exec(line)
+    if (!match) return {}
     const key = match[1]!
     const rawVal = match[2]!.trim()
     if (!rawVal) continue
     if (rawVal.startsWith('[') && rawVal.endsWith(']')) {
-      const list = rawVal
+      result[key] = rawVal
         .slice(1, -1)
         .split(',')
         .map(item => item.trim().replace(/^["']|["']$/g, ''))
         .filter(Boolean)
-      result[key] = list
     } else if (rawVal === 'true' || rawVal === 'false') {
       result[key] = rawVal === 'true'
     } else if (/^-?\d+(\.\d+)?$/.test(rawVal)) {
@@ -169,6 +174,10 @@ function parseInlineBodyFrontmatter(body: string): Record<string, KnowledgePrope
     }
   }
   return result
+}
+
+function parseInlineBodyFrontmatter(body: string): Record<string, KnowledgePropertyValue> {
+  return sanitizePropertyRecord(parseInlineFrontmatterRaw(body))
 }
 
 export function sanitizePropertyRecord(

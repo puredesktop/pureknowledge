@@ -18,6 +18,7 @@ import {
   createKnowledgePage,
   createKnowledgeSpace,
   extractWikiLinks,
+  isKnowledgeDirectoryPage,
   type KnowledgeMutationActor,
 } from './knowledgeStore'
 import { normalizeStatusValue, sanitizePropertyRecord } from './knowledgeBases'
@@ -263,13 +264,15 @@ export function normalizeImportedMarkdownLinks(
     targetTitleByPath?: ReadonlyMap<string, string>
   } = {},
 ): string {
-  const replaceSegment = (segment: string): string =>
-    segment.replace(
+  const replaceSegment = (segment: string): string => {
+    // 1. Convert relative Markdown links (skipping links with #section fragments so section anchors are preserved)
+    const afterMdLinks = segment.replace(
       /(?<!!)\[([^\]]+)\]\(([^)]+)\)/g,
       (whole, label: string, rawHref: string) => {
         const href = rawHref.trim()
         if (/^(?:https?:|mailto:|tel:|#)/i.test(href)) return whole
-        const pathOnly = href.split('#')[0]?.split('?')[0] ?? ''
+        if (href.includes('#')) return whole
+        const pathOnly = href.split('?')[0] ?? ''
         if (!IMPORTABLE_TEXT_EXT.test(pathOnly)) return whole
         let decoded = pathOnly
         try {
@@ -283,7 +286,9 @@ export function normalizeImportedMarkdownLinks(
             options.sourcePath ?? '',
             decoded,
           ).toLowerCase()
-          targetTitle = options.targetTitleByPath.get(resolvedRel)
+          targetTitle =
+            options.targetTitleByPath.get(resolvedRel) ??
+            options.targetTitleByPath.get(resolvedRel.replace(IMPORTABLE_TEXT_EXT, ''))
         }
         if (!targetTitle) {
           const fileName = decoded.split('/').pop() ?? decoded
@@ -297,6 +302,37 @@ export function normalizeImportedMarkdownLinks(
         return `[[${targetTitle}]]`
       },
     )
+
+    // 2. Normalize path-qualified Obsidian wikilinks like [[folder/Page]] when the batch resolves them
+    if (!options.targetTitleByPath || options.targetTitleByPath.size === 0) {
+      return afterMdLinks
+    }
+    return afterMdLinks.replace(
+      /\[\[([^\]]+)\]\]/g,
+      (whole, rawInner: string) => {
+        const pipeIdx = rawInner.indexOf('|')
+        const rawTarget = (pipeIdx === -1 ? rawInner : rawInner.slice(0, pipeIdx)).trim()
+        if (!rawTarget.includes('/') || rawTarget.includes('#')) return whole
+        const cleanNorm = normalizeImportPath(rawTarget).toLowerCase()
+        const withoutExt = cleanNorm.replace(IMPORTABLE_TEXT_EXT, '')
+        const resolved =
+          options.targetTitleByPath!.get(cleanNorm) ??
+          options.targetTitleByPath!.get(`${withoutExt}.md`) ??
+          options.targetTitleByPath!.get(withoutExt)
+        if (!resolved || resolved.toLowerCase() === rawTarget.toLowerCase()) {
+          return whole
+        }
+        const display =
+          pipeIdx === -1
+            ? rawTarget.split('/').pop()?.replace(IMPORTABLE_TEXT_EXT, '').trim() ?? rawTarget
+            : rawInner.slice(pipeIdx + 1).trim()
+        if (display && display.toLowerCase() !== resolved.toLowerCase()) {
+          return `[[${resolved}|${display}]]`
+        }
+        return `[[${resolved}]]`
+      },
+    )
+  }
 
   const lines = body.split('\n')
   let fenceChar: '`' | '~' | null = null
@@ -454,25 +490,63 @@ export function prepareImportPreview(
   const validFiles = files.filter(
     file => Boolean(file.content.trim()) || IMPORTABLE_TEXT_EXT.test(file.path),
   )
-  // Pass 1: discover each file's final title (frontmatter -> H1 -> cleaned filename)
-  const targetTitleByPath = new Map<string, string>()
-  for (let i = 0; i < validFiles.length; i += 1) {
-    const file = validFiles[i]!
+  // Pass 1: discover each file's title and detect title collisions across folders
+  const entries = validFiles.map((file, i) => {
     const normalizedPath = normalizeImportPath(file.path)
-    const rawFileName = normalizedPath.split('/').pop() ?? `Imported Note ${i + 1}.md`
+    const parts = normalizedPath.split('/').filter(Boolean)
+    const rawFileName = parts.pop() ?? `Imported Note ${i + 1}.md`
+    const folderSegments = parts.map(seg => stripNotionUuid(seg).cleaned)
+    const cleanedStem = stripNotionUuid(rawFileName).cleaned
     const { meta, body: rawBody } = parseFrontmatterAndBody(file.content)
     const metaTitle =
       typeof meta.title === 'string' && meta.title.trim() ? meta.title.trim() : null
     const headingTitle = !metaTitle ? extractFirstHeading(rawBody) : null
-    const finalTitle = metaTitle ?? headingTitle ?? stripNotionUuid(rawFileName).cleaned
-    if (normalizedPath) {
-      targetTitleByPath.set(normalizedPath.toLowerCase(), finalTitle)
+    const finalTitle = metaTitle ?? headingTitle ?? cleanedStem
+    const pathQualifiedKey = [...folderSegments, cleanedStem].filter(Boolean).join('/')
+    return {
+      file,
+      normalizedPath,
+      finalTitle,
+      pathQualifiedKey: pathQualifiedKey || finalTitle,
+    }
+  })
+
+  const titleCounts = new Map<string, number>()
+  for (const entry of entries) {
+    const k = entry.finalTitle.toLowerCase()
+    titleCounts.set(k, (titleCounts.get(k) ?? 0) + 1)
+  }
+
+  const targetTitleByPath = new Map<string, string>()
+  const extraAliasByIndex = new Map<number, string>()
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!
+    const hasCollision = (titleCounts.get(entry.finalTitle.toLowerCase()) ?? 0) > 1
+    const linkTarget = hasCollision ? entry.pathQualifiedKey : entry.finalTitle
+    if (hasCollision && entry.pathQualifiedKey.toLowerCase() !== entry.finalTitle.toLowerCase()) {
+      extraAliasByIndex.set(i, entry.pathQualifiedKey)
+    }
+    if (entry.normalizedPath) {
+      const lowerPath = entry.normalizedPath.toLowerCase()
+      targetTitleByPath.set(lowerPath, linkTarget)
+      targetTitleByPath.set(lowerPath.replace(IMPORTABLE_TEXT_EXT, ''), linkTarget)
+      const lowerQualified = entry.pathQualifiedKey.toLowerCase()
+      targetTitleByPath.set(lowerQualified, linkTarget)
     }
   }
-  // Pass 2: parse full preview resolving relative .md links to the actual destination titles
-  return validFiles.map((file, index) =>
-    parseImportedMarkdown(file, index, targetTitleByPath),
-  )
+
+  // Pass 2: parse full preview resolving relative .md and path-qualified [[wikilinks]]
+  return entries.map((entry, index) => {
+    const item = parseImportedMarkdown(entry.file, index, targetTitleByPath)
+    const extraAlias = extraAliasByIndex.get(index)
+    if (
+      extraAlias &&
+      !item.aliases.some(a => a.toLowerCase() === extraAlias.toLowerCase())
+    ) {
+      return { ...item, aliases: [...item.aliases, extraAlias] }
+    }
+    return item
+  })
 }
 
 export const ZIP_MAX_ENTRY_BYTES = 2 * 1024 * 1024 // 2 MiB per Markdown entry
@@ -837,6 +911,7 @@ export function importPagesIntoStore(
         page =>
           page.spaceId === destinationSpaceId &&
           page.parentId === parentId &&
+          isKnowledgeDirectoryPage(page) &&
           page.title.toLowerCase() === cleanSeg.toLowerCase(),
       )
       if (existingDir) {
