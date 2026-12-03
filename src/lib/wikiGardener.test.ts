@@ -183,4 +183,70 @@ describe('wikiGardener & backlinks engine', () => {
     expect(after.brokenLinks).toHaveLength(0)
     expect(after.orphans).toHaveLength(0)
   })
+
+  it('verifies target resolution for duplicate titles and does not mislink to the wrong sibling', () => {
+    let store = createDefaultKnowledgeStore()
+    const spaceId = store.activeSpaceId
+    store = createKnowledgePage(store, {
+      spaceId,
+      kind: 'wiki',
+      title: 'Shared Protocol',
+      body: 'First version.',
+    })
+    const firstId = store.activePageId!
+    store = createKnowledgePage(store, {
+      spaceId,
+      kind: 'wiki',
+      title: 'Shared Protocol',
+      body: 'Second version.',
+    })
+    const secondId = store.activePageId!
+    // Ensure deterministic creation order (firstId older than secondId)
+    store = {
+      ...store,
+      pages: store.pages.map(p =>
+        p.id === firstId
+          ? { ...p, createdAt: '2026-01-01T00:00:00.000Z' }
+          : p.id === secondId
+            ? { ...p, createdAt: '2026-06-01T00:00:00.000Z' }
+            : p,
+      ),
+    }
+    store = createKnowledgePage(store, {
+      spaceId,
+      kind: 'wiki',
+      title: 'Notes',
+      body: 'Refer to Shared Protocol during setup.',
+    })
+
+    // Mentions for the shadowed duplicate page should not offer a misdirected auto-link
+    expect(findUnlinkedMentions(store, spaceId, secondId)).toHaveLength(0)
+    // Orphan finding for the shadowed duplicate page marks canAutoLinkInHub=false and insertOrphanLinkInHub is a safe no-op
+    const secondOrphan = findOrphanPages(store, spaceId).find(o => o.pageId === secondId)
+    expect(secondOrphan?.canAutoLinkInHub).toBe(false)
+    expect(insertOrphanLinkInHub(store, spaceId, secondId)).toBe(store)
+  })
+
+  it('audits large libraries quickly using the rarest-token mention index', () => {
+    const base = createDefaultKnowledgeStore()
+    const root = base.pages[0]!
+    const pages = [
+      root,
+      ...Array.from({ length: 600 }, (_, i) => ({
+        ...root,
+        id: `page-perf-${i}`,
+        parentId: root.id,
+        title: `Unique page name ${i}`,
+        slug: `unique-page-name-${i}`,
+        aliases: [],
+        body: 'Unrelated prose spanning a few paragraphs. '.repeat(25),
+      })),
+    ]
+    const bigStore = { ...base, pages }
+    const start = performance.now()
+    const report = auditWikiGardener(bigStore, bigStore.activeSpaceId)
+    const elapsed = performance.now() - start
+    expect(report.unlinkedMentions).toHaveLength(0)
+    expect(elapsed).toBeLessThan(1000)
+  })
 })

@@ -1,4 +1,4 @@
-import { useRef, useState, type ChangeEvent, type DragEvent } from 'react'
+import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from 'react'
 import { Button } from '@purescience/platform-ui/components/common/buttons/Button'
 import { Modal } from '@purescience/platform-ui/components/common/overlays/Modal'
 import { PlatformIcon } from '@purescience/platform-ui/components/chrome/PlatformIcon'
@@ -372,7 +372,7 @@ export interface ImportModalProps {
   onImport: (
     items: ImportPreviewItem[],
     options: { createSpaceName?: string; preserveFolders: boolean },
-  ) => void
+  ) => void | Promise<boolean | void>
 }
 
 export function ImportModal({
@@ -400,8 +400,16 @@ export function ImportModal({
   const folderInputRef = useRef<HTMLInputElement>(null)
   const pasteInputRef = useRef<HTMLTextAreaElement>(null)
   const newSpaceInputRef = useRef<HTMLInputElement>(null)
+  const sessionRef = useRef(0)
+  const nextRowIdRef = useRef(1)
 
   const selectedCount = previewItems.filter(item => item.selected).length
+
+  const assignUniqueIds = (items: ImportPreviewItem[]): ImportPreviewItem[] =>
+    items.map(item => ({
+      ...item,
+      id: `import-row-${nextRowIdRef.current++}`,
+    }))
 
   const setError = (message: string | null, kind: ImportErrorKind | null = null): void => {
     setErrorMessage(message)
@@ -409,6 +417,8 @@ export function ImportModal({
   }
 
   const resetAll = (): void => {
+    sessionRef.current += 1
+    setBusy(false)
     setPreviewItems([])
     setError(null)
     setWarnings([])
@@ -416,6 +426,13 @@ export function ImportModal({
     setDestination('current')
     setNewSpaceName('')
   }
+
+  useEffect(() => {
+    if (!open) {
+      sessionRef.current += 1
+      setBusy(false)
+    }
+  }, [open])
 
   const handleClose = (): void => {
     resetAll()
@@ -425,6 +442,7 @@ export function ImportModal({
   const processFileList = async (files: FileList | File[]): Promise<void> => {
     const fileArray = Array.from(files)
     if (fileArray.length === 0) return
+    const session = sessionRef.current
     setBusy(true)
     setError(null)
     setWarnings([])
@@ -432,10 +450,13 @@ export function ImportModal({
       const collected: RawImportFile[] = []
       const nextWarnings: string[] = []
       for (const file of fileArray) {
+        if (sessionRef.current !== session) return
         const lower = file.name.toLowerCase()
         if (lower.endsWith('.zip')) {
           const buffer = await file.arrayBuffer()
+          if (sessionRef.current !== session) return
           const result = await extractZipMarkdownFiles(buffer)
+          if (sessionRef.current !== session) return
           collected.push(...result.files)
           nextWarnings.push(...result.warnings)
           if (result.files.length === 0) {
@@ -445,6 +466,7 @@ export function ImportModal({
           }
         } else if (/\.(md|markdown|txt)$/i.test(lower)) {
           const content = await file.text()
+          if (sessionRef.current !== session) return
           const relPath =
             (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
             file.name
@@ -453,6 +475,8 @@ export function ImportModal({
           nextWarnings.push(`Skipped non-Markdown file "${file.name}".`)
         }
       }
+
+      if (sessionRef.current !== session) return
 
       if (collected.length === 0) {
         setError(
@@ -464,10 +488,11 @@ export function ImportModal({
         return
       }
 
-      const parsed = prepareImportPreview(collected)
+      const parsed = assignUniqueIds(prepareImportPreview(collected))
       setPreviewItems(current => [...current, ...parsed])
       setWarnings(nextWarnings)
     } catch (cause) {
+      if (sessionRef.current !== session) return
       setError(
         cause instanceof Error
           ? cause.message
@@ -475,7 +500,9 @@ export function ImportModal({
         'files',
       )
     } finally {
-      setBusy(false)
+      if (sessionRef.current === session) {
+        setBusy(false)
+      }
     }
   }
 
@@ -500,12 +527,14 @@ export function ImportModal({
       setError('Paste Markdown content with optional YAML frontmatter first.', 'paste')
       return
     }
-    const parsed = prepareImportPreview([
-      {
-        path: pasteFilename.trim() || 'Imported Note.md',
-        content: pasteContent,
-      },
-    ])
+    const parsed = assignUniqueIds(
+      prepareImportPreview([
+        {
+          path: pasteFilename.trim() || 'Imported Note.md',
+          content: pasteContent,
+        },
+      ]),
+    )
     setPreviewItems(current => [...current, ...parsed])
     setPasteContent('')
   }
@@ -518,16 +547,23 @@ export function ImportModal({
     )
   }
 
-  const confirmImport = (): void => {
+  const confirmImport = async (): Promise<void> => {
     if (selectedCount === 0) return
     if (destination === 'new' && !newSpaceName.trim()) {
       setError('Enter a name for the new space or switch back to the current space.', 'destination')
       return
     }
-    onImport(previewItems, {
+    const outcome = await onImport(previewItems, {
       createSpaceName: destination === 'new' ? newSpaceName.trim() : undefined,
       preserveFolders,
     })
+    if (outcome === false) {
+      setError(
+        'Could not save the imported pages to local storage. Try importing fewer files or freeing browser storage.',
+        'files',
+      )
+      return
+    }
     resetAll()
     onClose()
   }

@@ -449,21 +449,24 @@ export function WikiHealthPanel({
                       <small>{orphan.reason}</small>
                     </StyledHealthRowInfo>
                     <StyledHealthActions>
+                      {orphan.canAutoLinkInHub ? (
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          data-pureknowledge-primary
+                          data-testid="gardener-fix-link-hub"
+                          onClick={() => onLinkOrphanInHub(orphan.pageId)}
+                        >
+                          Insert link in Hub
+                        </Button>
+                      ) : null}
                       <Button
-                        variant="primary"
+                        variant={orphan.canAutoLinkInHub ? 'subtle' : 'primary'}
                         size="sm"
-                        data-pureknowledge-primary
-                        data-testid="gardener-fix-link-hub"
-                        onClick={() => onLinkOrphanInHub(orphan.pageId)}
-                      >
-                        Insert link in Hub
-                      </Button>
-                      <Button
-                        variant="subtle"
-                        size="sm"
+                        {...(orphan.canAutoLinkInHub ? {} : { 'data-pureknowledge-primary': true })}
                         onClick={() => onJumpToPage(orphan.pageId)}
                       >
-                        Open page
+                        {orphan.canAutoLinkInHub ? 'Open page' : 'Open to rename'}
                       </Button>
                     </StyledHealthActions>
                   </StyledHealthRow>

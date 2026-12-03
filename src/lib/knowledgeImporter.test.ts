@@ -228,4 +228,56 @@ describe('knowledgeImporter (Obsidian / Notion Markdown & ZIP)', () => {
     expect(freezeThaw?.tags).toEqual(['cryo', 'protocol'])
     expect(freezeThaw?.body).toContain('[[Safety Rules]]')
   })
+
+  it('preserves Markdown when horizontal rules are not frontmatter', () => {
+    const doc = '---\n\nImportant introduction.\n\n---\nMore.'
+    const parsed = parseFrontmatterAndBody(doc)
+    expect(parsed.meta).toEqual({})
+    expect(parsed.body).toBe(doc)
+  })
+
+  it('resolves relative Markdown links to actual destination titles and keeps code examples intact', () => {
+    const preview = prepareImportPreview([
+      {
+        path: 'docs/A.md',
+        content:
+          'Link: [label](./B.md)\nInline: `[keep](B.md)`\n```md\n[also keep](B.md)\n```',
+      },
+      {
+        path: 'docs/B.md',
+        content: '# Human title\n\nContent here.',
+      },
+    ])
+    const pageA = preview.find(item => item.sourcePath === 'docs/A.md')!
+    expect(pageA.body).toContain('Link: [[Human title|label]]')
+    expect(pageA.body).toContain('`[keep](B.md)`')
+    expect(pageA.body).toContain('[also keep](B.md)')
+  })
+
+  it('preserves nested properties from native PureKnowledge JSON frontmatter and bounds ZIP decompression', async () => {
+    const nativePage = [
+      '---',
+      JSON.stringify({
+        title: 'Native Page',
+        status: 'verified',
+        tags: ['core'],
+        properties: { owner: 'Dr. Vance', priority: 'high' },
+      }),
+      '---',
+      'Body text.',
+    ].join('\n')
+    const parsed = parseImportedMarkdown({ path: 'native.md', content: nativePage })
+    expect(parsed.properties).toEqual({ owner: 'Dr. Vance', priority: 'high' })
+
+    const bigZip = await buildDeflatedZip([
+      { path: 'huge.md', content: 'A'.repeat(20_000) },
+      { path: 'small.md', content: '# Small\n\nHello' },
+    ])
+    const bounded = await extractZipMarkdownFiles(bigZip, {
+      maxEntryBytes: 2048,
+      maxTotalBytes: 4096,
+    })
+    expect(bounded.files.map(f => f.path)).toEqual(['small.md'])
+    expect(bounded.warnings.some(w => w.includes('huge.md'))).toBe(true)
+  })
 })

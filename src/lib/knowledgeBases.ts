@@ -376,13 +376,14 @@ export function updatePageFrontmatterStatus(
   store: KnowledgeStore,
   pageId: string,
   nextStatus: KnowledgePageStatus,
-  options?: { actor?: KnowledgeMutationActor },
+  options?: { actor?: KnowledgeMutationActor; forceRefreshVerification?: boolean },
 ): KnowledgeStore {
   const page = store.pages.find(candidate => candidate.id === pageId)
   if (!page) return store
   const nextProperties = { ...(page.properties ?? {}) }
-  if (nextStatus === 'verified' && !nextProperties.verifiedAt) {
-    nextProperties.verifiedAt = new Date().toISOString().slice(0, 10)
+  const nowIso = new Date().toISOString()
+  if (nextStatus === 'verified' && (!nextProperties.verifiedAt || options?.forceRefreshVerification)) {
+    nextProperties.verifiedAt = nowIso.slice(0, 10)
   }
   return updateKnowledgePage(
     store,
@@ -390,6 +391,15 @@ export function updatePageFrontmatterStatus(
     {
       status: nextStatus,
       ...(Object.keys(nextProperties).length > 0 ? { properties: nextProperties } : {}),
+      ...(options?.forceRefreshVerification
+        ? {
+            lastChecked: {
+              actorType: options.actor?.type === 'agent' ? 'agent' : 'human',
+              actorName: options.actor?.name ?? 'You',
+              at: nowIso,
+            },
+          }
+        : {}),
     },
     options,
   )

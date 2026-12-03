@@ -35,6 +35,8 @@ export interface UnlinkedMentionFinding {
   sourcePageTitle: string
   targetPageId: string
   targetPageTitle: string
+  /** Canonical wikilink target verified to resolve to `targetPageId`. */
+  linkTargetTitle: string
   matchedText: string
   matchIndex: number
   snippet: string
@@ -54,6 +56,8 @@ export interface OrphanPageFinding {
   pageTitle: string
   updatedAt: string
   reason: string
+  /** Whether a wikilink in the Hub can uniquely resolve to this page's ID. */
+  canAutoLinkInHub: boolean
 }
 
 export interface WikiGardenerReport {
@@ -306,9 +310,36 @@ function findCodeOnlySpans(body: string): TextSpan[] {
 }
 
 /**
+ * Return a title or alias that uniquely resolves to `page.id` via
+ * `findPageByWikiTitle`. Returns null when another page with the same
+ * title/alias wins resolution so Gardener never writes a link to the wrong page.
+ */
+export function resolveUniqueWikiLinkTarget(
+  store: KnowledgeStore,
+  spaceId: string,
+  page: KnowledgePage,
+): string | null {
+  const candidates = [page.title, ...(page.aliases ?? [])]
+  for (const raw of candidates) {
+    const label = raw.trim()
+    if (!label) continue
+    if (findPageByWikiTitle(store, spaceId, label)?.id === page.id) {
+      return label
+    }
+  }
+  return null
+}
+
+function extractWordTokens(text: string): string[] {
+  return text.toLowerCase().match(/[a-z0-9_]+/g) ?? []
+}
+
+/**
  * Find unlinked mentions of page titles/aliases across a space (or pointing to
  * a single `forTargetPageId`). Skips code blocks, inline code, headings, and
  * text already inside [[wikilinks]] or Markdown links.
+ *
+ * Uses a rarest-token inverted index so large libraries scan in near-linear time.
  */
 export function findUnlinkedMentions(
   store: KnowledgeStore,
@@ -325,10 +356,21 @@ export function findUnlinkedMentions(
     ? spacePages.filter(page => page.id === forTargetPageId)
     : spacePages
 
+  interface IndexedTargetTerm {
+    page: KnowledgePage
+    term: string
+    termLower: string
+    linkTargetTitle: string
+    tokens: string[]
+    order: number
+  }
+
   // Build searchable terms per target page (longest first so specific titles match before shorter aliases).
-  const targetTerms: Array<{ page: KnowledgePage; term: string }> = []
+  const targetTerms: IndexedTargetTerm[] = []
   for (const target of targetPages) {
     if (target.title === '_index') continue
+    const linkTargetTitle = resolveUniqueWikiLinkTarget(store, spaceId, target)
+    if (!linkTargetTitle) continue
     const candidates = [target.title, ...(target.aliases ?? [])]
     const seen = new Set<string>()
     for (const rawTerm of candidates) {
@@ -337,19 +379,75 @@ export function findUnlinkedMentions(
       const key = term.toLowerCase()
       if (key === 'start here' || seen.has(key)) continue
       seen.add(key)
-      targetTerms.push({ page: target, term })
+      targetTerms.push({
+        page: target,
+        term,
+        termLower: key,
+        linkTargetTitle,
+        tokens: Array.from(new Set(extractWordTokens(key))),
+        order: 0,
+      })
     }
   }
   targetTerms.sort((a, b) => b.term.length - a.term.length)
+  targetTerms.forEach((entry, idx) => {
+    entry.order = idx
+  })
+
+  // Count token frequency across target terms and bucket each term under its rarest token.
+  const tokenFreq = new Map<string, number>()
+  for (const entry of targetTerms) {
+    for (const tok of entry.tokens) {
+      tokenFreq.set(tok, (tokenFreq.get(tok) ?? 0) + 1)
+    }
+  }
+  const byRarestToken = new Map<string, IndexedTargetTerm[]>()
+  const fallbackTerms: IndexedTargetTerm[] = []
+  for (const entry of targetTerms) {
+    if (entry.tokens.length === 0) {
+      fallbackTerms.push(entry)
+      continue
+    }
+    let rarest = entry.tokens[0]!
+    let minCount = tokenFreq.get(rarest) ?? Number.MAX_SAFE_INTEGER
+    for (let i = 1; i < entry.tokens.length; i += 1) {
+      const tok = entry.tokens[i]!
+      const count = tokenFreq.get(tok) ?? Number.MAX_SAFE_INTEGER
+      if (count < minCount) {
+        minCount = count
+        rarest = tok
+      }
+    }
+    const bucket = byRarestToken.get(rarest)
+    if (bucket) bucket.push(entry)
+    else byRarestToken.set(rarest, [entry])
+  }
 
   const findings: UnlinkedMentionFinding[] = []
   for (const source of spacePages) {
     if (!source.body.trim()) continue
+    const bodyLower = source.body.toLowerCase()
+    const bodyTokens = new Set(extractWordTokens(bodyLower))
+
+    const candidateSet = new Set<IndexedTargetTerm>(fallbackTerms)
+    for (const tok of bodyTokens) {
+      const bucket = byRarestToken.get(tok)
+      if (!bucket) continue
+      for (const entry of bucket) {
+        if (entry.page.id === source.id) continue
+        if (bodyLower.includes(entry.termLower)) {
+          candidateSet.add(entry)
+        }
+      }
+    }
+    if (candidateSet.size === 0) continue
+
+    const candidates = [...candidateSet].sort((a, b) => a.order - b.order)
     const excluded = findExcludedSpans(source.body)
     const claimedSpans: TextSpan[] = []
     const matchedTargetsForSource = new Set<string>()
 
-    for (const { page: target, term } of targetTerms) {
+    for (const { page: target, term, linkTargetTitle } of candidates) {
       if (target.id === source.id) continue
       if (matchedTargetsForSource.has(target.id)) continue
 
@@ -374,6 +472,7 @@ export function findUnlinkedMentions(
             sourcePageTitle: source.title,
             targetPageId: target.id,
             targetPageTitle: target.title,
+            linkTargetTitle,
             matchedText: match[0],
             matchIndex: start,
             snippet: extractContextSnippet(source.body, start, match[0].length),
@@ -396,11 +495,19 @@ export function linkUnlinkedMention(
 ): KnowledgeStore {
   const source = store.pages.find(page => page.id === finding.sourcePageId)
   if (!source) return store
+  const target = store.pages.find(page => page.id === finding.targetPageId)
+  if (!target) return store
+
+  const resolvedTargetLabel =
+    findPageByWikiTitle(store, source.spaceId, finding.linkTargetTitle || finding.targetPageTitle)?.id === target.id
+      ? (finding.linkTargetTitle || finding.targetPageTitle)
+      : resolveUniqueWikiLinkTarget(store, source.spaceId, target)
+  if (!resolvedTargetLabel) return store
 
   const replacement =
-    finding.matchedText.toLowerCase() === finding.targetPageTitle.toLowerCase()
-      ? `[[${finding.targetPageTitle}]]`
-      : `[[${finding.targetPageTitle}|${finding.matchedText}]]`
+    finding.matchedText.toLowerCase() === resolvedTargetLabel.toLowerCase()
+      ? `[[${resolvedTargetLabel}]]`
+      : `[[${resolvedTargetLabel}|${finding.matchedText}]]`
 
   const excluded = findExcludedSpans(source.body)
   let replaceAt = -1
@@ -648,12 +755,16 @@ export function findOrphanPages(
     if (isKnowledgeDirectoryPage(page)) continue
     if (childCount.get(page.id)) continue
     if (!incomingIds.has(page.id)) {
+      const canAutoLinkInHub = resolveUniqueWikiLinkTarget(store, spaceId, page) !== null
       findings.push({
         id: `orphan:${page.id}`,
         pageId: page.id,
         pageTitle: page.title,
         updatedAt: page.updatedAt,
-        reason: 'Zero incoming wikilinks and no child pages point here yet.',
+        reason: canAutoLinkInHub
+          ? 'Zero incoming wikilinks and no child pages point here yet.'
+          : 'Zero incoming wikilinks, and another page shares this title — rename or add a unique alias before linking from the Hub.',
+        canAutoLinkInHub,
       })
     }
   }
@@ -670,6 +781,8 @@ export function insertOrphanLinkInHub(
 ): KnowledgeStore {
   const orphan = store.pages.find(page => page.id === orphanPageId)
   if (!orphan) return store
+  const linkTarget = resolveUniqueWikiLinkTarget(store, spaceId, orphan)
+  if (!linkTarget) return store
   const space = store.spaces.find(candidate => candidate.id === spaceId)
   const hub =
     (space?.rootPageId
@@ -686,7 +799,10 @@ export function insertOrphanLinkInHub(
   if (alreadyLinked) return store
 
   const trimmed = hub.body.trimEnd()
-  const entry = `- [[${orphan.title}]]`
+  const entry =
+    linkTarget.toLowerCase() === orphan.title.toLowerCase()
+      ? `- [[${linkTarget}]]`
+      : `- [[${linkTarget}|${orphan.title}]]`
   const nextBody = trimmed ? `${trimmed}\n${entry}` : entry
   return updateKnowledgePage(store, hub.id, { body: nextBody }, options)
 }

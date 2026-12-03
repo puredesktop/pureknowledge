@@ -173,4 +173,31 @@ describe('knowledgeBases engine', () => {
     store = updatePageFrontmatterProperty(store, pageId, 'priority', undefined)
     expect(store.pages.find(p => p.id === pageId)?.properties?.priority).toBeUndefined()
   })
+
+  it('forceRefreshVerification refreshes verifiedAt, lastChecked, and updatedAt for an already-verified stale page', () => {
+    let store = createDefaultKnowledgeStore()
+    store = createKnowledgePage(store, {
+      spaceId: store.activeSpaceId,
+      kind: 'wiki',
+      title: 'Old Verified SOP',
+      status: 'verified',
+      properties: { verifiedAt: '2020-01-01' },
+    })
+    const pageId = store.activePageId!
+    store = {
+      ...store,
+      pages: store.pages.map(p =>
+        p.id === pageId ? { ...p, updatedAt: '2020-01-01T00:00:00.000Z' } : p,
+      ),
+    }
+
+    const refreshed = updatePageFrontmatterStatus(store, pageId, 'verified', {
+      forceRefreshVerification: true,
+    })
+    expect(refreshed).not.toBe(store)
+    const updated = refreshed.pages.find(p => p.id === pageId)!
+    expect(updated.updatedAt).not.toBe('2020-01-01T00:00:00.000Z')
+    expect(updated.lastChecked?.at).toBeTruthy()
+    expect(updated.properties?.verifiedAt).not.toBe('2020-01-01')
+  })
 })

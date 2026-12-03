@@ -102,6 +102,9 @@ function parseYamlScalarValue(raw: string): string | number | boolean | string[]
  * Parse YAML or JSON frontmatter from the start of a Markdown document.
  * Handles scalar strings, quoted values, numbers, booleans, inline arrays,
  * and multi-line `- item` YAML lists.
+ *
+ * Only strips the delimited block after validating it is real frontmatter;
+ * Markdown starting with a horizontal rule `---` is preserved intact.
  */
 export function parseFrontmatterAndBody(raw: string): {
   meta: Record<string, unknown>
@@ -119,7 +122,7 @@ export function parseFrontmatterAndBody(raw: string): {
   const body = normalized.slice(4 + closeMatch.index + closeMatch[0].length)
   const trimmedBlock = block.trim()
   if (!trimmedBlock) {
-    return { meta: {}, body }
+    return { meta: {}, body: normalized }
   }
 
   // JSON frontmatter (PureKnowledge native format)
@@ -130,14 +133,15 @@ export function parseFrontmatterAndBody(raw: string): {
         return { meta: parsed as Record<string, unknown>, body }
       }
     } catch {
-      // Fall through to YAML parser
+      return { meta: {}, body: normalized }
     }
   }
 
-  // Lightweight YAML frontmatter parser
+  // Lightweight YAML frontmatter parser — validate every non-blank line before stripping
   const meta: Record<string, unknown> = {}
   const lines = block.split('\n')
   let activeArrayKey: string | null = null
+  let keyCount = 0
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim()
@@ -155,12 +159,13 @@ export function parseFrontmatterAndBody(raw: string): {
 
     const kvMatch = /^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/.exec(rawLine)
     if (!kvMatch) {
-      activeArrayKey = null
-      continue
+      // Contains non-YAML prose (e.g. a paragraph between two horizontal rules): keep whole document.
+      return { meta: {}, body: normalized }
     }
 
     const key = kvMatch[1]!.trim()
     const rest = kvMatch[2]!.trim()
+    keyCount += 1
     if (!rest) {
       meta[key] = []
       activeArrayKey = key
@@ -168,6 +173,10 @@ export function parseFrontmatterAndBody(raw: string): {
       activeArrayKey = null
       meta[key] = parseYamlScalarValue(rest)
     }
+  }
+
+  if (keyCount === 0) {
+    return { meta: {}, body: normalized }
   }
 
   return { meta, body }
@@ -216,34 +225,132 @@ export function extractInlineHashtags(body: string): string[] {
   return [...tags]
 }
 
+function normalizeImportPath(path: string): string {
+  const parts = path.replace(/\\/g, '/').split('/')
+  const resolved: string[] = []
+  for (const part of parts) {
+    if (!part || part === '.') continue
+    if (part === '..') {
+      resolved.pop()
+    } else {
+      resolved.push(part)
+    }
+  }
+  return resolved.join('/')
+}
+
+function resolveRelativeImportPath(sourcePath: string, hrefPath: string): string {
+  const cleanHref = hrefPath.replace(/\\/g, '/')
+  if (cleanHref.startsWith('/')) {
+    return normalizeImportPath(cleanHref.slice(1))
+  }
+  const sourceNorm = normalizeImportPath(sourcePath)
+  const dirParts = sourceNorm.split('/').slice(0, -1)
+  return normalizeImportPath([...dirParts, cleanHref].join('/'))
+}
+
 /**
- * Convert Notion-exported relative markdown links like
+ * Convert Notion/Obsidian relative markdown links like
  * `[Other Note](Other%20Note%200123456789abcdef0123456789abcdef.md)` into `[[Other Note]]`
- * while preserving external URLs and existing `[[wikilinks]]`.
+ * while preserving external URLs, existing `[[wikilinks]]`, fenced code blocks,
+ * and inline code spans. When `targetTitleByPath` is provided, resolves relative
+ * paths against the actual imported page titles.
  */
-export function normalizeImportedMarkdownLinks(body: string): string {
-  return body.replace(
-    /(?<!!)\[([^\]]+)\]\(([^)]+)\)/g,
-    (whole, label: string, rawHref: string) => {
-      const href = rawHref.trim()
-      if (/^(?:https?:|mailto:|tel:|#)/i.test(href)) return whole
-      if (!IMPORTABLE_TEXT_EXT.test(href.split('#')[0] ?? '')) return whole
-      let decoded = href.split('#')[0] ?? href
-      try {
-        decoded = decodeURIComponent(decoded)
-      } catch {
-        // Keep raw href if percent-encoding is malformed
+export function normalizeImportedMarkdownLinks(
+  body: string,
+  options: {
+    sourcePath?: string
+    targetTitleByPath?: ReadonlyMap<string, string>
+  } = {},
+): string {
+  const replaceSegment = (segment: string): string =>
+    segment.replace(
+      /(?<!!)\[([^\]]+)\]\(([^)]+)\)/g,
+      (whole, label: string, rawHref: string) => {
+        const href = rawHref.trim()
+        if (/^(?:https?:|mailto:|tel:|#)/i.test(href)) return whole
+        const pathOnly = href.split('#')[0]?.split('?')[0] ?? ''
+        if (!IMPORTABLE_TEXT_EXT.test(pathOnly)) return whole
+        let decoded = pathOnly
+        try {
+          decoded = decodeURIComponent(decoded)
+        } catch {
+          // Keep raw href if percent-encoding is malformed
+        }
+        let targetTitle: string | undefined
+        if (options.targetTitleByPath && options.targetTitleByPath.size > 0) {
+          const resolvedRel = resolveRelativeImportPath(
+            options.sourcePath ?? '',
+            decoded,
+          ).toLowerCase()
+          targetTitle = options.targetTitleByPath.get(resolvedRel)
+        }
+        if (!targetTitle) {
+          const fileName = decoded.split('/').pop() ?? decoded
+          targetTitle = stripNotionUuid(fileName).cleaned
+        }
+        const cleanLabel = label.trim()
+        if (!targetTitle) return whole
+        if (cleanLabel && cleanLabel.toLowerCase() !== targetTitle.toLowerCase()) {
+          return `[[${targetTitle}|${cleanLabel}]]`
+        }
+        return `[[${targetTitle}]]`
+      },
+    )
+
+  const lines = body.split('\n')
+  let fenceChar: '`' | '~' | null = null
+  let fenceLen = 0
+  return lines
+    .map(rawLine => {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+      const eol = rawLine.endsWith('\r') ? '\r' : ''
+      const fenceMatch = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line)
+      if (fenceMatch) {
+        const marker = fenceMatch[1]!
+        if (!fenceChar) {
+          fenceChar = marker[0] as '`' | '~'
+          fenceLen = marker.length
+          return rawLine
+        }
+        if (
+          marker[0] === fenceChar &&
+          marker.length >= fenceLen &&
+          new RegExp(`^[ \\t]{0,3}${fenceChar}{${fenceLen},}[ \\t]*$`).test(line)
+        ) {
+          fenceChar = null
+          fenceLen = 0
+          return rawLine
+        }
       }
-      const fileName = decoded.split('/').pop() ?? decoded
-      const { cleaned } = stripNotionUuid(fileName)
-      const cleanLabel = label.trim()
-      if (!cleaned) return whole
-      if (cleanLabel && cleanLabel.toLowerCase() !== cleaned.toLowerCase()) {
-        return `[[${cleaned}|${cleanLabel}]]`
+      if (fenceChar) return rawLine
+
+      // Preserve inline code spans while rewriting Markdown links outside them
+      let out = ''
+      let i = 0
+      let plainStart = 0
+      while (i < line.length) {
+        if (line[i] === '`') {
+          let tickEnd = i
+          while (tickEnd < line.length && line[tickEnd] === '`') tickEnd += 1
+          const ticks = line.slice(i, tickEnd)
+          const close = line.indexOf(ticks, tickEnd)
+          if (close !== -1) {
+            out += replaceSegment(line.slice(plainStart, i))
+            out += line.slice(i, close + ticks.length)
+            i = close + ticks.length
+            plainStart = i
+            continue
+          }
+          i = tickEnd
+          continue
+        }
+        i += 1
       }
-      return `[[${cleaned}]]`
-    },
-  )
+      out += replaceSegment(line.slice(plainStart))
+      return out + eol
+    })
+    .join('\n')
 }
 
 function normalizeTagList(raw: unknown): string[] {
@@ -271,15 +378,19 @@ function extractFirstHeading(body: string): string | null {
 export function parseImportedMarkdown(
   file: RawImportFile,
   index = 0,
+  targetTitleByPath?: ReadonlyMap<string, string>,
 ): ImportPreviewItem {
-  const normalizedPath = file.path.replace(/\\/g, '/').replace(/^\/+/, '')
+  const normalizedPath = normalizeImportPath(file.path)
   const segments = normalizedPath.split('/').filter(Boolean)
   const rawFileName = segments.pop() ?? `Imported Note ${index + 1}.md`
   const folderSegments = segments.map(seg => stripNotionUuid(seg).cleaned)
   const fileTitleInfo = stripNotionUuid(rawFileName)
 
   const { meta, body: rawBody } = parseFrontmatterAndBody(file.content)
-  const body = normalizeImportedMarkdownLinks(rawBody).trim()
+  const body = normalizeImportedMarkdownLinks(rawBody, {
+    sourcePath: normalizedPath,
+    targetTitleByPath,
+  }).trim()
 
   const metaTitle =
     typeof meta.title === 'string' && meta.title.trim() ? meta.title.trim() : null
@@ -308,7 +419,16 @@ export function parseImportedMarkdown(
       ? [meta.alias.trim()]
       : []
 
-  const properties = sanitizePropertyRecord(meta)
+  const nestedProps =
+    meta.properties &&
+    typeof meta.properties === 'object' &&
+    !Array.isArray(meta.properties)
+      ? sanitizePropertyRecord(meta.properties as Record<string, unknown>)
+      : {}
+  const properties = {
+    ...nestedProps,
+    ...sanitizePropertyRecord(meta),
+  }
   const wikiLinks = extractWikiLinks(body)
 
   return {
@@ -331,12 +451,42 @@ export function parseImportedMarkdown(
 export function prepareImportPreview(
   files: readonly RawImportFile[],
 ): ImportPreviewItem[] {
-  return files
-    .filter(file => Boolean(file.content.trim()) || IMPORTABLE_TEXT_EXT.test(file.path))
-    .map((file, index) => parseImportedMarkdown(file, index))
+  const validFiles = files.filter(
+    file => Boolean(file.content.trim()) || IMPORTABLE_TEXT_EXT.test(file.path),
+  )
+  // Pass 1: discover each file's final title (frontmatter -> H1 -> cleaned filename)
+  const targetTitleByPath = new Map<string, string>()
+  for (let i = 0; i < validFiles.length; i += 1) {
+    const file = validFiles[i]!
+    const normalizedPath = normalizeImportPath(file.path)
+    const rawFileName = normalizedPath.split('/').pop() ?? `Imported Note ${i + 1}.md`
+    const { meta, body: rawBody } = parseFrontmatterAndBody(file.content)
+    const metaTitle =
+      typeof meta.title === 'string' && meta.title.trim() ? meta.title.trim() : null
+    const headingTitle = !metaTitle ? extractFirstHeading(rawBody) : null
+    const finalTitle = metaTitle ?? headingTitle ?? stripNotionUuid(rawFileName).cleaned
+    if (normalizedPath) {
+      targetTitleByPath.set(normalizedPath.toLowerCase(), finalTitle)
+    }
+  }
+  // Pass 2: parse full preview resolving relative .md links to the actual destination titles
+  return validFiles.map((file, index) =>
+    parseImportedMarkdown(file, index, targetTitleByPath),
+  )
 }
 
-async function inflateRawBytes(compressed: Uint8Array): Promise<Uint8Array> {
+export const ZIP_MAX_ENTRY_BYTES = 2 * 1024 * 1024 // 2 MiB per Markdown entry
+export const ZIP_MAX_TOTAL_BYTES = 20 * 1024 * 1024 // 20 MiB total decoded text per archive
+
+export interface ZipExtractionLimits {
+  maxEntryBytes?: number
+  maxTotalBytes?: number
+}
+
+async function inflateRawBytesBounded(
+  compressed: Uint8Array,
+  maxBytes: number,
+): Promise<Uint8Array> {
   if (typeof DecompressionStream === 'undefined') {
     throw new Error(
       'This browser does not support DecompressionStream("deflate-raw") for compressed ZIP entries.',
@@ -345,8 +495,33 @@ async function inflateRawBytes(compressed: Uint8Array): Promise<Uint8Array> {
   const stream = new Blob([compressed as unknown as BlobPart])
     .stream()
     .pipeThrough(new DecompressionStream('deflate-raw'))
-  const ab = await new Response(stream).arrayBuffer()
-  return new Uint8Array(ab)
+  const reader = stream.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined)
+        throw new Error(
+          `Decoded size exceeds the ${Math.round(maxBytes / 1024)} KB safety limit.`,
+        )
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
 }
 
 function shouldSkipArchivePath(path: string): boolean {
@@ -363,11 +538,14 @@ function shouldSkipArchivePath(path: string): boolean {
 /**
  * Zero-dependency ZIP reader supporting STORE (0) and DEFLATE (8) entries.
  * Uses the Central Directory so entries written with data descriptors (bit 3)
- * extract accurately.
+ * extract accurately, while bounding per-entry and total decompressed memory.
  */
 export async function extractZipMarkdownFiles(
   buffer: ArrayBuffer,
+  limits: ZipExtractionLimits = {},
 ): Promise<ZipExtractionResult> {
+  const maxEntryBytes = limits.maxEntryBytes ?? ZIP_MAX_ENTRY_BYTES
+  const maxTotalBytes = limits.maxTotalBytes ?? ZIP_MAX_TOTAL_BYTES
   const bytes = new Uint8Array(buffer)
   const view = new DataView(buffer)
   if (bytes.byteLength < 22) {
@@ -394,6 +572,7 @@ export async function extractZipMarkdownFiles(
   const files: RawImportFile[] = []
   const warnings: string[] = []
   let skippedCount = 0
+  let totalDecodedBytes = 0
 
   let cursor = cdOffset
   for (let i = 0; i < totalEntries; i += 1) {
@@ -408,6 +587,7 @@ export async function extractZipMarkdownFiles(
     const flags = view.getUint16(cursor + 8, true)
     const compressionMethod = view.getUint16(cursor + 10, true)
     const compressedSize = view.getUint32(cursor + 20, true)
+    const uncompressedSize = view.getUint32(cursor + 24, true)
     const fileNameLen = view.getUint16(cursor + 28, true)
     const extraLen = view.getUint16(cursor + 30, true)
     const commentLen = view.getUint16(cursor + 32, true)
@@ -426,6 +606,23 @@ export async function extractZipMarkdownFiles(
     }
     if ((flags & 1) !== 0) {
       warnings.push(`Skipped encrypted file "${rawPath}".`)
+      skippedCount += 1
+      continue
+    }
+
+    const remainingBudget = maxTotalBytes - totalDecodedBytes
+    if (remainingBudget <= 0) {
+      warnings.push(
+        `Stopped importing after reaching the ${Math.round(maxTotalBytes / (1024 * 1024))} MB archive size limit; skipped "${rawPath}".`,
+      )
+      skippedCount += 1
+      continue
+    }
+    const entryBudget = Math.min(maxEntryBytes, remainingBudget)
+    if (uncompressedSize > entryBudget) {
+      warnings.push(
+        `Skipped "${rawPath}" (size ${Math.round(uncompressedSize / 1024)} KB exceeds the ${Math.round(entryBudget / 1024)} KB limit).`,
+      )
       skippedCount += 1
       continue
     }
@@ -455,9 +652,16 @@ export async function extractZipMarkdownFiles(
     try {
       let uncompressed: Uint8Array
       if (compressionMethod === 0) {
+        if (payload.byteLength > entryBudget) {
+          warnings.push(
+            `Skipped "${rawPath}" (exceeds the ${Math.round(entryBudget / 1024)} KB limit).`,
+          )
+          skippedCount += 1
+          continue
+        }
         uncompressed = payload
       } else if (compressionMethod === 8) {
-        uncompressed = await inflateRawBytes(payload)
+        uncompressed = await inflateRawBytesBounded(payload, entryBudget)
       } else {
         warnings.push(
           `Skipped "${rawPath}" (unsupported ZIP compression method ${compressionMethod}).`,
@@ -465,6 +669,7 @@ export async function extractZipMarkdownFiles(
         skippedCount += 1
         continue
       }
+      totalDecodedBytes += uncompressed.byteLength
       files.push({
         path: rawPath,
         content: decoder.decode(uncompressed),

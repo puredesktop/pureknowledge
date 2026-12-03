@@ -262,25 +262,29 @@ export function createStandaloneDemoStore(): KnowledgeStore {
   }
 }
 
-export function loadStandaloneStore(): KnowledgeStore {
+export function readPersistedStandaloneStore(): KnowledgeStore | null {
   try {
     const raw = window.localStorage.getItem(STANDALONE_STORAGE_KEY)
-    if (raw) {
-      const parsed = JSON.parse(raw) as KnowledgeStore
-      if (parsed && parsed.schemaVersion === 1 && Array.isArray(parsed.pages) && parsed.pages.length > 0) {
-        return parsed
-      }
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as KnowledgeStore
+    if (
+      parsed &&
+      parsed.schemaVersion === 1 &&
+      Array.isArray(parsed.pages) &&
+      parsed.pages.length > 0
+    ) {
+      return parsed
     }
   } catch {
-    // Fall back to fresh seeded store if storage is unavailable or corrupted
+    return null
   }
-  return createStandaloneDemoStore()
+  return null
+}
+
+export function loadStandaloneStore(): KnowledgeStore {
+  return readPersistedStandaloneStore() ?? createStandaloneDemoStore()
 }
 
 export function saveStandaloneStore(store: KnowledgeStore): void {
-  try {
-    window.localStorage.setItem(STANDALONE_STORAGE_KEY, JSON.stringify(store))
-  } catch {
-    // Ignore storage quota errors in standalone demo mode
-  }
+  window.localStorage.setItem(STANDALONE_STORAGE_KEY, JSON.stringify(store))
 }

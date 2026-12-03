@@ -2437,12 +2437,17 @@ export function KnowledgeWorkspace({
   })
   useKnowledgeAgentTools(!boot.standalone, { store, saveStore, storePath, meaning })
   const [importModalOpen, setImportModalOpen] = useState(false)
-  const [standaloneTheme, setStandaloneTheme] = useState<'light' | 'dark'>(() =>
-    typeof document !== 'undefined' &&
-    document.documentElement.getAttribute('data-platform-theme') === 'dark'
+  const [standaloneTheme, setStandaloneTheme] = useState<'light' | 'dark'>(() => {
+    if (typeof window !== 'undefined' && boot.standalone) {
+      const requested = new URLSearchParams(window.location.search).get('theme')?.toLowerCase()
+      if (requested === 'dark') return 'dark'
+      if (requested === 'light' || requested === 'sepia') return 'light'
+    }
+    return typeof document !== 'undefined' &&
+      document.documentElement.getAttribute('data-platform-theme') === 'dark'
       ? 'dark'
-      : 'light',
-  )
+      : 'light'
+  })
   const toggleStandaloneTheme = useCallback(() => {
     setStandaloneTheme(current => {
       const next = current === 'dark' ? 'light' : 'dark'
@@ -2639,26 +2644,37 @@ export function KnowledgeWorkspace({
     if (tagFilter && !allSpaceTags.includes(tagFilter)) setTagFilter(null)
   }, [allSpaceTags, tagFilter])
 
-  const gardenerReport = useMemo(
-    () =>
-      store && activeSpace
-        ? auditWikiGardener(store, activeSpace.id, Date.now())
-        : {
-            unlinkedMentions: [],
-            brokenLinks: [],
-            orphans: [],
-            stalePages: [],
-            duplicateTitles: [],
-            totalCount: 0,
-          },
-    [activeSpace, store],
-  )
+  const activeSpaceId = activeSpace?.id ?? null
+  const storePages = store?.pages ?? null
+  const storeSpaces = store?.spaces ?? null
+  const gardenerReport = useMemo(() => {
+    if (!storePages || !storeSpaces || !activeSpaceId) {
+      return {
+        unlinkedMentions: [],
+        brokenLinks: [],
+        orphans: [],
+        stalePages: [],
+        duplicateTitles: [],
+        totalCount: 0,
+      }
+    }
+    // Memoized strictly on pages/spaces/activeSpaceId so selecting pages does not re-audit.
+    const auditSnapshot: KnowledgeStore = {
+      schemaVersion: 1,
+      spaces: storeSpaces,
+      pages: storePages,
+      activity: [],
+      activeSpaceId,
+      activePageId: null,
+    }
+    return auditWikiGardener(auditSnapshot, activeSpaceId, Date.now())
+  }, [activeSpaceId, storePages, storeSpaces])
   const spacePages = useMemo(
     () =>
-      store && activeSpace
-        ? store.pages.filter(page => page.spaceId === activeSpace.id)
+      storePages && activeSpaceId
+        ? storePages.filter(page => page.spaceId === activeSpaceId)
         : [],
-    [activeSpace, store],
+    [activeSpaceId, storePages],
   )
 
   // The search box and the searchKnowledge tool share one ranking. Words answer at once; meaning joins when the model
@@ -3192,65 +3208,132 @@ export function KnowledgeWorkspace({
   }
 
   const updatePageStatus = (pageId: string, nextStatus: KnowledgePageStatus): void => {
-    void mutate(current =>
-      updatePageFrontmatterStatus(current, pageId, nextStatus, {
+    let changed = false
+    let pageTitle = ''
+    void mutate(current => {
+      pageTitle = current.pages.find(p => p.id === pageId)?.title ?? pageId
+      const next = updatePageFrontmatterStatus(current, pageId, nextStatus, {
         actor: HUMAN_ACTIVITY_ACTOR,
-      }),
-    )
+      })
+      changed = next !== current
+      return next
+    }).then(ok => {
+      if (ok && changed) {
+        recordUserOperation(
+          'page.update',
+          `Set status of "${pageTitle}" to ${BASES_STATUS_LABELS[nextStatus]}`,
+        )
+      }
+    })
   }
 
   const handleLinkMention = (finding: UnlinkedMentionFinding): void => {
-    void mutate(current =>
-      linkUnlinkedMention(current, finding, { actor: HUMAN_ACTIVITY_ACTOR }),
-    )
+    let changed = false
+    void mutate(current => {
+      const next = linkUnlinkedMention(current, finding, { actor: HUMAN_ACTIVITY_ACTOR })
+      changed = next !== current
+      return next
+    }).then(ok => {
+      if (ok && changed) {
+        recordUserOperation(
+          'page.update',
+          `Linked mention of "${finding.targetPageTitle}" in "${finding.sourcePageTitle}"`,
+        )
+      }
+    })
   }
 
   const handleRemoveBrokenLink = (finding: BrokenLinkFinding): void => {
-    void mutate(current =>
-      removeBrokenWikiLink(current, finding.sourcePageId, finding.targetTitle, {
-        actor: HUMAN_ACTIVITY_ACTOR,
-      }),
-    )
+    let changed = false
+    void mutate(current => {
+      const next = removeBrokenWikiLink(
+        current,
+        finding.sourcePageId,
+        finding.targetTitle,
+        { actor: HUMAN_ACTIVITY_ACTOR },
+      )
+      changed = next !== current
+      return next
+    }).then(ok => {
+      if (ok && changed) {
+        recordUserOperation(
+          'page.update',
+          `Removed broken link [[${finding.targetTitle}]] from "${finding.sourcePageTitle}"`,
+        )
+      }
+    })
   }
 
   const handleLinkOrphanInHub = (orphanPageId: string): void => {
     const spaceId = activeSpace.id
-    void mutate(current =>
-      insertOrphanLinkInHub(current, spaceId, orphanPageId, {
+    let changed = false
+    let orphanTitle = ''
+    void mutate(current => {
+      orphanTitle = current.pages.find(p => p.id === orphanPageId)?.title ?? orphanPageId
+      const next = insertOrphanLinkInHub(current, spaceId, orphanPageId, {
         actor: HUMAN_ACTIVITY_ACTOR,
-      }),
-    )
+      })
+      changed = next !== current
+      return next
+    }).then(ok => {
+      if (ok && changed) {
+        recordUserOperation(
+          'page.update',
+          `Linked orphan page "${orphanTitle}" in space Hub`,
+        )
+      }
+    })
   }
 
   const handleVerifyStalePage = (pageId: string): void => {
-    void mutate(current =>
-      updatePageFrontmatterStatus(current, pageId, 'verified', {
+    let changed = false
+    let pageTitle = ''
+    void mutate(current => {
+      pageTitle = current.pages.find(p => p.id === pageId)?.title ?? pageId
+      const next = updatePageFrontmatterStatus(current, pageId, 'verified', {
         actor: HUMAN_ACTIVITY_ACTOR,
-      }),
-    )
+        forceRefreshVerification: true,
+      })
+      changed = next !== current
+      return next
+    }).then(ok => {
+      if (ok && changed) {
+        recordUserOperation('page.update', `Verified page "${pageTitle}"`)
+      }
+    })
   }
 
   const handleImportPages = (
     items: ImportPreviewItem[],
     options: { createSpaceName?: string; preserveFolders: boolean },
-  ): void => {
+  ): Promise<boolean> => {
     const spaceId = activeSpace.id
-    void mutate(current => {
+    let importedCount = 0
+    let createdSpaceName: string | null = null
+    return mutate(current => {
       const result = importPagesIntoStore(current, spaceId, items, {
         createSpaceName: options.createSpaceName,
         preserveFolders: options.preserveFolders,
         actor: HUMAN_ACTIVITY_ACTOR,
       })
+      importedCount = result.importedCount
+      createdSpaceName =
+        options.createSpaceName?.trim() && result.spaceId !== spaceId
+          ? options.createSpaceName.trim()
+          : null
       return result.store
     }).then(ok => {
-      if (ok) {
+      if (ok && importedCount > 0) {
         setActiveView('wiki')
-        const count = items.filter(item => item.selected).length
+        if (createdSpaceName) {
+          recordUserOperation('space.create', `Created space "${createdSpaceName}"`)
+        }
         recordUserOperation(
           'page.import',
-          `Imported ${count} page${count === 1 ? '' : 's'} into PureKnowledge`,
+          `Imported ${importedCount} page${importedCount === 1 ? '' : 's'} into PureKnowledge`,
         )
       }
+      return ok
     })
   }
 
@@ -5967,30 +6050,58 @@ function OpenPageEditor({
                 <StyledFieldLabel>Frontmatter properties</StyledFieldLabel>
                 {Object.keys(pageProperties).length > 0 ? (
                   <StyledFrontmatterStrip style={{ marginTop: 0 }}>
-                    {Object.entries(pageProperties).map(([key, value]) => (
-                      <StyledFrontmatterChip key={key}>
-                        <strong>{formatPropertyLabel(key)}</strong>{' '}
-                        {formatPropertyValue(value)}
-                        <StyledFrontmatterRemove
-                          type="button"
-                          aria-label={`Remove property ${key}`}
-                          title={`Remove ${formatPropertyLabel(key)}`}
-                          onClick={() =>
-                            onSave(current =>
-                              updatePageFrontmatterProperty(
-                                current,
-                                page.id,
-                                key,
-                                undefined,
-                                { actor: HUMAN_ACTIVITY_ACTOR },
-                              ),
-                            )
+                    {Object.entries(pageProperties).map(([key, value]) => {
+                      const editable = Object.prototype.hasOwnProperty.call(
+                        page.properties ?? {},
+                        key,
+                      )
+                      return (
+                        <StyledFrontmatterChip
+                          key={key}
+                          title={
+                            editable
+                              ? undefined
+                              : 'Derived from governance or inline frontmatter'
                           }
                         >
-                          <PlatformIcon icon={X} size={12} strokeWidth={2} />
-                        </StyledFrontmatterRemove>
-                      </StyledFrontmatterChip>
-                    ))}
+                          <strong>{formatPropertyLabel(key)}</strong>{' '}
+                          {formatPropertyValue(value)}
+                          {editable ? (
+                            <StyledFrontmatterRemove
+                              type="button"
+                              aria-label={`Remove property ${key}`}
+                              title={`Remove ${formatPropertyLabel(key)}`}
+                              onClick={() => {
+                                let changed = false
+                                afterSave(
+                                  onSave(current => {
+                                    const next = updatePageFrontmatterProperty(
+                                      current,
+                                      page.id,
+                                      key,
+                                      undefined,
+                                      { actor: HUMAN_ACTIVITY_ACTOR },
+                                    )
+                                    changed = next !== current
+                                    return next
+                                  }),
+                                  () => {
+                                    if (changed) {
+                                      recordUserOperation(
+                                        'page.update',
+                                        `Removed property "${key}" from "${page.title}"`,
+                                      )
+                                    }
+                                  },
+                                )
+                              }}
+                            >
+                              <PlatformIcon icon={X} size={12} strokeWidth={2} />
+                            </StyledFrontmatterRemove>
+                          ) : null}
+                        </StyledFrontmatterChip>
+                      )
+                    })}
                   </StyledFrontmatterStrip>
                 ) : (
                   <StyledSubtle>No custom frontmatter properties yet.</StyledSubtle>
@@ -6001,10 +6112,27 @@ function OpenPageEditor({
                     if (!newPropKey.trim() || !newPropValue.trim()) return
                     const key = newPropKey.trim()
                     const val = newPropValue.trim()
-                    onSave(current =>
-                      updatePageFrontmatterProperty(current, page.id, key, val, {
-                        actor: HUMAN_ACTIVITY_ACTOR,
+                    let changed = false
+                    afterSave(
+                      onSave(current => {
+                        const next = updatePageFrontmatterProperty(
+                          current,
+                          page.id,
+                          key,
+                          val,
+                          { actor: HUMAN_ACTIVITY_ACTOR },
+                        )
+                        changed = next !== current
+                        return next
                       }),
+                      () => {
+                        if (changed) {
+                          recordUserOperation(
+                            'page.update',
+                            `Set property "${key}" on "${page.title}"`,
+                          )
+                        }
+                      },
                     )
                     setNewPropKey('')
                     setNewPropValue('')
