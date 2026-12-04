@@ -113,7 +113,17 @@ import { keepKnowledgeVersion, keptPageTitle } from './lib/knowledgeSaveMerge'
 import { useKnowledgeAgentTools } from './hooks/useKnowledgeAgentTools'
 import { useKnowledgeMeaning } from './hooks/useKnowledgeMeaning'
 import { MeaningSearchLine } from './components/MeaningSearchLine'
+import {
+  ModalityFilterChips,
+  MultimodalFigureCard,
+} from './components/MultimodalSearchBar'
 import { MEANING_MIN_QUERY, rankKnowledgeWithMeaning, type KnowledgeMeaningHit } from './lib/knowledgeMeaning'
+import {
+  countMultimodalAssets,
+  searchKnowledgeMultimodal,
+  type KnowledgeModalityFilter,
+  type KnowledgeMultimodalHit,
+} from './lib/knowledgeMultimodal'
 import {
   useKnowledgeWorkspace,
   type KnowledgeStoreUpdate,
@@ -2680,6 +2690,7 @@ export function KnowledgeWorkspace({
   // The search box and the searchKnowledge tool share one ranking. Words answer at once; meaning joins when the model
   // has read the question, a moment later, so typing never waits for it.
   const asked = query.trim()
+  const [modalityFilter, setModalityFilter] = useState<KnowledgeModalityFilter>('all')
   const [questionVector, setQuestionVector] = useState<{ query: string; vector: number[] } | null>(null)
   const { vector: vectorForQuestion } = meaning
   useEffect(() => {
@@ -2720,6 +2731,24 @@ export function KnowledgeWorkspace({
         (!tagFilter || page.tags.includes(tagFilter)),
     )
   }, [activeSpace, meaningHits, query, statusFilter, store, tagFilter])
+
+  const spaceVisualStats = useMemo(
+    () => countMultimodalAssets(spacePages),
+    [spacePages],
+  )
+
+  const multimodalVisualHits = useMemo<KnowledgeMultimodalHit[]>(() => {
+    if (!store || !activeSpace || modalityFilter === 'notes') return []
+    if (!query.trim() && modalityFilter !== 'visual') return []
+    return searchKnowledgeMultimodal(store, query, {
+      spaceId: activeSpace.id,
+      statusFilter,
+      tagFilter,
+      modalityFilter: 'visual',
+      meaningHits,
+      limit: 16,
+    })
+  }, [activeSpace, meaningHits, modalityFilter, query, statusFilter, store, tagFilter])
 
   const wikiPages = useMemo(() => {
     if (!store || !activeSpace) return []
@@ -2801,6 +2830,22 @@ export function KnowledgeWorkspace({
       })
     },
     [mutate, store],
+  )
+
+  const jumpToMultimodalHit = useCallback(
+    (hit: KnowledgeMultimodalHit) => {
+      selectPage(hit.page.id)
+      const captionTarget = hit.caption?.trim().toLowerCase()
+      if (!captionTarget || typeof document === 'undefined') return
+      requestAnimationFrame(() => {
+        const imgs = Array.from(document.querySelectorAll<HTMLImageElement>('img[alt]'))
+        const match = imgs.find(img =>
+          (img.getAttribute('alt') ?? '').toLowerCase().includes(captionTarget.slice(0, 32)),
+        )
+        match?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      })
+    },
+    [selectPage],
   )
 
   const canGoBack = useMemo(() => {
@@ -3661,6 +3706,12 @@ export function KnowledgeWorkspace({
             onClear={() => setQuery('')}
           />
           <GuidanceStatusFilter value={statusFilter} onChange={setStatusFilter} />
+          <ModalityFilterChips
+            value={modalityFilter}
+            onChange={setModalityFilter}
+            visualCount={spaceVisualStats.total}
+            compact
+          />
           {allSpaceTags.length > 0 ? (
             <StyledTagFilterRow aria-label="Filter by tag">
               {(() => {
@@ -3765,19 +3816,42 @@ export function KnowledgeWorkspace({
               </Button>
             </StyledSmallComposer>
           ) : null}
-          {query.trim() || statusFilter !== 'all' || tagFilter !== null ? visiblePages.length ? visiblePages.map(result => (
-            <StyledTreeItem key={result.id}>
-              <StyledSearchResult type="button" {...agentRefs(result)} aria-current={activePage?.id === result.id ? 'page' : undefined} onClick={() => selectPage(result.id)}>
-                <span>{result.title}</span>
-                <GuidanceSearchDetails page={result} store={store} />
-                {meaningHits?.get(result.id)?.matched === 'meaning' ? (
-                  <StyledMeaningMatch>
-                    <b>Close in meaning</b> {meaningHits.get(result.id)?.snippet}
-                  </StyledMeaningMatch>
+          {query.trim() || statusFilter !== 'all' || tagFilter !== null || modalityFilter === 'visual' ? (
+            (modalityFilter === 'visual' ? multimodalVisualHits.length > 0 : visiblePages.length > 0 || multimodalVisualHits.length > 0) ? (
+              <>
+                {multimodalVisualHits.length > 0 ? (
+                  <StyledTreeItem key="__multimodal-visual-group">
+                    <div
+                      data-testid="pk-multimodal-results"
+                      style={{ display: 'flex', flexDirection: 'column', gap: '6px', padding: '4px 0 8px' }}
+                    >
+                      {multimodalVisualHits.map(hit => (
+                        <MultimodalFigureCard
+                          key={hit.id}
+                          hit={hit}
+                          active={activePage?.id === hit.page.id}
+                          onSelect={jumpToMultimodalHit}
+                        />
+                      ))}
+                    </div>
+                  </StyledTreeItem>
                 ) : null}
-              </StyledSearchResult>
-            </StyledTreeItem>
-          )) : <StyledSubtle role="status">No pages match{query.trim() ? ` “${query.trim()}”` : ''}{tagFilter ? ` #${tagFilter}` : ''} ({guidanceFilterLabel(statusFilter)}).</StyledSubtle> : <>
+                {modalityFilter !== 'visual' ? visiblePages.map(result => (
+                  <StyledTreeItem key={result.id}>
+                    <StyledSearchResult type="button" {...agentRefs(result)} aria-current={activePage?.id === result.id ? 'page' : undefined} onClick={() => selectPage(result.id)}>
+                      <span>{result.title}</span>
+                      <GuidanceSearchDetails page={result} store={store} />
+                      {meaningHits?.get(result.id)?.matched === 'meaning' ? (
+                        <StyledMeaningMatch>
+                          <b>Close in meaning</b> {meaningHits.get(result.id)?.snippet}
+                        </StyledMeaningMatch>
+                      ) : null}
+                    </StyledSearchResult>
+                  </StyledTreeItem>
+                )) : null}
+              </>
+            ) : <StyledSubtle role="status">No {modalityFilter === 'visual' ? 'figures or PDF pages' : 'pages'} match{query.trim() ? ` “${query.trim()}”` : ''}{tagFilter ? ` #${tagFilter}` : ''} ({guidanceFilterLabel(statusFilter)}).</StyledSubtle>
+          ) : <>
           {(() => {
             const rootPage = activeSpace.rootPageId
               ? store.pages.find(

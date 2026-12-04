@@ -12,6 +12,16 @@ import type { KnowledgeStore } from './knowledgeTypes'
 
 export const STANDALONE_STORAGE_KEY = 'pureknowledge.standalone.store.v1'
 
+// Crisp local raster PNG scientific plots (0 external network calls, sanitizer-safe data:image/png)
+const DEMO_FIG_SPECTRUM =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAANwAAAB4CAYAAACZ15x5AAAEgklEQVR42u3cMY7bMBBG4b1ArpDTpd4q1ZY5XQ6SIkVOkARI4AUEGIa1lswZSuR8xSsMOFnJnmf+HIp8+f3n7z8AfXjxIQCEAwgHgHAA4QAQDiAcQDgAhAMIB4BwAOEAwgEYWrgvr28+YIBwwKTC/fj5C5gSIxwgUvqAAcIBhAMIRziAcADhCAcQDiAcQDjCAYQ7PZ/evr6joEC4Dnz/9vkd0oFwnUa3CxfpFBUIlzy6iZYgXMfRbYmUtwIChEsa3ZbXRjgQLnGEM6KBcAd1KY1yIFzH0W15TTgQLkG4tSYJ4UC4JOHuRUqFhUOEm/3kpotca68vQjrdyqldRriE0e3RewDCBQm3FikJB8IlN0zM30C4zk+bAITrvPBtHgfCdWiY3L4mHAiX0DDZ+t4KewJJRbhU4aovfF9vT1qeIyUe4bptz6ko2+2ud40kwh3WpZz51/7eaCZeEi41Tj6KlLMW3rVU15HScROE69YwqbRz4KPFf3M5wqU2TKoVzVaZSEe4rgvf1Z4ltTeQcLqUyaPbWqQ0yhHusGcpZyq4Z+6FcIQLLZpHkXKWglsbrT6KlIQjXFrDZPaC2/oZmMsRLnUNrlJ38oh/SzhzuHJdyi2R+tGD3KQjnC5l8AhvLnegcBVOb7o9uWuNkU/xWkaniP/HqV1GuOb5x5ZIOfKv+9b7r7ZEQrgTxKkZC+3R/G1rpCQc4cILTmfSCEc4XcpUQfZEyurSEa5jl3LEQtsyf9sTKQlHuNCCm6nQsq6XcIQLiVSzNU62Xu/eSFlZOsIFd+gqzt/2RkrCES51e47uJOEIp0sZJsQzkbKqdITr/CzlKEW2Z/72TKQkHOFC5jAzFFmva6y4g4BwgV26Wdbi9l7js5Gy4ihHuOBF31mPUciIlIQjXJcu5ZmL7IhrqyQd4QK7dDM0Tp65tpZISTjCNS36jlxgz8rWEikJR7imtrjFbrGScBa+U4u+NVISjnBpC99nLbAW2VojZaU1OcIFNExm+EU/w/UQrlG4kU+p2nty13J614ineLWeynUdKc9wOphTu4o0TEadv7WMLFGRssooR7iAx5pGj3FnKnLCES6tSznLvCmiS1lFOsIFNkxGW/CNGN2iIyXhCgkX8aSFxWbbdgjXaeF3pFEusqijI+XM0hEusGEy0s6BSNmiIyXhCggX9aTFCNFulGKeUTrCBa1FtTxL2bOoMoo4I1LOKh3hGr7UqIXvXkW1/J3Iv5UVKQk3uXA9d3wfMcplyCZaEu6wtajW7TmZRZUtW2aknE260sK1fonRz1JmFFUP2TIj5b37GFm8ssJFfXkZ85WogpqhQGeTrqRw0V9a5I7v1mu7LcoehdkjUn50fyPJV0a4jC8pa3vOnqJae29P2XpEyrPd92mFe/TBHEVWwfUqqJ73OErEHKFuSgo3yiFCo0jWM1IeLR/hDizE3ju+zziKHRUpjxLQHO5kBQcQrlOkqirgGSIl4V7fUJCLdFXu9VTCASAcQDiAcAAIBxAOAOEAwgGEA0A4gHAACAcQDgDhAMIB8/MfRZ4b3Of9kXMAAAAASUVORK5CYII='
+
+const DEMO_FIG_THROUGHPUT =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAANwAAAB4CAYAAACZ15x5AAACD0lEQVR42u3csRGDMAxAUS+QDVNSp0rFCNSMmCIFE5DcwRIYW/Irfu/j9E5UKvvvf0i6p+IjSMBJwEkCTgJOEnAScBJwkoCTgJMEnAScBJyk0OCm1+wDS8BJScF9vpuUMhtO8kvpA+uaHvO7SsBJwAEn4IATcMABJ+CAE3DAScABJ+CAE3DAASfggFO2QQcOOOCAA07AASfggANOwAEn4IADDjjggBNwwAEHHHDACbjs4Fx3il+tQY/6Dle7ZMPZcMABBxxwAg44AQcccAIOOAEHHHDAAQdc7J7LWiXggBNwwAEHHHDAAQcccMABBxxwwAEHnIADDjjggAMOOOCAAw444IADDjjgwAEOOOCAAw44AQecq12tqgXO1S5Xu2TD2XCjgutl0IEDDjjggAMOOOCAAw444IADDjjggAMOOOCAAw444IADDjjggAMOOOCAAw444IADDjjggAMOOOCAAy4+OIMOHHDAAQcccMABBxxwwAEHHHDAAWfQgQOu7dWuXq5UeYerXUNc7bJZbDgbDjjggAMOOOCAAw444IADDjjgDDpwwAHnHcABBxxwwAEHHHDAAQcccAYdOOCA8w7ggDPowAEHHHDAAQcccMABBxxwwHkHcMAZdOCAA847gAMOOOCAAw444DoCJ2WuK3CSgJOAk4CTBJwEnCTgJOAk4CQBJwEnCTgJOEnAScBJ+TsBq0qDEik84UcAAAAASUVORK5CYII='
+
+const DEMO_FIG_FREEZER =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAANwAAAB4CAYAAACZ15x5AAACAklEQVR42u3cTWoCQRCAUc/iGeYC3sW1B3DtyVx4EhcuPIEKyggN4s8I4hTdNW/xIEpIQpuPKhPo2el8uQIxZg4BBAeCAwQHggMEB4IDwQGCA8EBggPBgeCApoNbrtYOGAQHSYPbH46QkgkHVkoHDIIDwYHgBAeCA8EJDgQHggPBCQ4EB4ITHAgOBAcIDgQHghMcCA4EJzgQHAiOUNtF5xwyB+d2p3r0sRXOw61dBEy3wnlYKQmI7fljBEfAezfBCY6A6Tb0HIJjxL9MCk5wCE5wggPB8Yd/dJtygkNwghOc4BAcCE5wIDjrpLVScAhOcIITHIIDwQkOBGed7Eb9fASH4ATngAWH4CBncG53wq1dJpx10lqZd6XcbeZ35XmP63xcgnMew4+9h8OEM+EEB4Iz3Uw5wSE4wQlOcAgOBCc4EJx10lopOAQnOMEJTnCCA8EJLu90M+UEh+AEJzjBITixiU5wCA7BCU5wgqOuKEQnOAQnuE/Bud1pXH0QLX99t3aZcKabKWel5DWCyOBEJzjBCU5wgssZgOgEJ7YJfW/BCS78F/3RlH8OwX0J7t0Lxe9qi9/5C86LLTrB0W5k4msoOEBwIDgQnOBAcCA4wYHgQHAgOMGB4EBwggPBwVSDg8yqCg4QHAgOBAcIDgQHCA4EB4IDBAeCAwQHggMEB4KD/G5fs5PkYnCYqwAAAABJRU5ErkJggg=='
+
 export function createStandaloneDemoStore(): KnowledgeStore {
   const spaceId = 'space-demo-research-wiki'
   const rootId = 'page-demo-root-index'
@@ -114,7 +124,14 @@ export function createStandaloneDemoStore(): KnowledgeStore {
           team: 'Instrumentation',
         },
         tags: ['sop', 'instruments'],
-        links: [],
+        links: [
+          {
+            id: 'link-demo-calibration-pdf',
+            type: 'file',
+            title: 'Spectrometer Calibration Standard 2026 (p. 3)',
+            path: 'attachments/spectrometer-calibration-standard-2026.pdf#page=3',
+          },
+        ],
         createdAt: '2026-10-12T08:45:00.000Z',
         updatedAt: '2026-11-29T11:05:00.000Z',
         body: [
@@ -124,6 +141,8 @@ export function createStandaloneDemoStore(): KnowledgeStore {
           '- Allow the deuterium lamp 20 minutes to thermally stabilize.',
           '- Log baseline drift and attach raw CSV output per the [[Reproducibility Checklist]].',
           '- First-time operators must complete [[Lab Onboarding Protocol]] before running unattended queues.',
+          '',
+          `![Figure 1: Deuterium lamp spectral calibration curve at 486.1 nm and 656.3 nm reference peaks](${DEMO_FIG_SPECTRUM})`,
           '',
           '## Acceptance Threshold',
           'Peak drift must remain within `±0.2 nm` across three consecutive control standards.',
@@ -172,7 +191,14 @@ export function createStandaloneDemoStore(): KnowledgeStore {
           team: 'Genomics',
         },
         tags: ['roadmap', 'genomics'],
-        links: [],
+        links: [
+          {
+            id: 'link-demo-flowcell-pdf',
+            type: 'file',
+            title: 'Flow-Cell Multiplexing Spec Sheet (p. 2)',
+            path: 'attachments/flowcell-multiplexing-spec.pdf#page=2',
+          },
+        ],
         createdAt: '2026-11-15T15:10:00.000Z',
         updatedAt: '2026-12-01T10:12:00.000Z',
         body: [
@@ -182,6 +208,8 @@ export function createStandaloneDemoStore(): KnowledgeStore {
           '- Onboard two visiting fellows via [[Lab Onboarding Protocol]].',
           '- Validate automated QC exports against the Reproducibility Checklist before freezing pipeline v2.4.',
           '- Expand overnight batch runs from 24 to 48 multiplexed samples.',
+          '',
+          `![Figure 2: Q4 multiplexed sequencing throughput ramp from 24 to 48 overnight samples](${DEMO_FIG_THROUGHPUT})`,
         ].join('\n'),
       },
       {
@@ -229,6 +257,8 @@ export function createStandaloneDemoStore(): KnowledgeStore {
         updatedAt: '2026-11-30T08:50:00.000Z',
         body: [
           'Freezer -80C Rack B2 alarm sensor showed a 3-minute door-open spike on Tuesday.',
+          '',
+          `![Figure 3: Freezer -80C Rack B2 thermal excursion trace with alarm threshold](${DEMO_FIG_FREEZER})`,
           '',
           '## Follow-Up',
           '- Replace gasket seal on Shelf 3.',
