@@ -28,6 +28,7 @@ import {
   formatPropertyValue,
   groupBasesByStatus,
   queryBasesPages,
+  resolvePageStatus,
   type BasesSortDirection,
   type BasesSortField,
   type BasesViewMode,
@@ -703,6 +704,7 @@ export function BasesViewPanel({
   const [kindFilter, setKindFilter] = useState<KnowledgePageKind | 'all'>('all')
   const [tagFilter, setTagFilter] = useState<string>('all')
   const [modalityFilter, setModalityFilter] = useState<KnowledgeModalityFilter>('all')
+  const [visualLimit, setVisualLimit] = useState<number>(24)
   const [sortField, setSortField] = useState<BasesSortField>('updatedAt')
   const [sortDirection, setSortDirection] = useState<BasesSortDirection>('desc')
   const [draggedPageId, setDraggedPageId] = useState<string | null>(null)
@@ -746,7 +748,7 @@ export function BasesViewPanel({
     if (!query.trim() && modalityFilter !== 'visual') return []
     const scopedPages = pages.filter(
       page =>
-        (statusFilter === 'all' || (page.status ?? 'draft') === statusFilter) &&
+        (statusFilter === 'all' || resolvePageStatus(page) === statusFilter) &&
         (kindFilter === 'all' || page.kind === kindFilter) &&
         (tagFilter === 'all' || page.tags.includes(tagFilter)),
     )
@@ -763,10 +765,15 @@ export function BasesViewPanel({
       {
         spaceId: activeSpace.id,
         modalityFilter: 'visual',
-        limit: 24,
+        limit: Math.max(visualLimit, scopedPages.length * 4, 100),
       },
     )
-  }, [activeSpace, kindFilter, modalityFilter, pages, query, statusFilter, tagFilter])
+  }, [activeSpace, kindFilter, modalityFilter, pages, query, statusFilter, tagFilter, visualLimit])
+
+  const shownBasesVisualHits = useMemo(
+    () => basesVisualHits.slice(0, visualLimit),
+    [basesVisualHits, visualLimit],
+  )
 
   const hasFilters = Boolean(
     query.trim() ||
@@ -992,11 +999,25 @@ export function BasesViewPanel({
       </StyledFilterBar>
 
       <StyledBasesContent>
-        {basesVisualHits.length > 0 ? (
-          <BasesMultimodalVisualStrip
-            hits={basesVisualHits}
-            onSelect={hit => onOpenPage(hit.page.id)}
-          />
+        {shownBasesVisualHits.length > 0 ? (
+          <>
+            <BasesMultimodalVisualStrip
+              hits={shownBasesVisualHits}
+              onSelect={hit => onOpenPage(hit.page.id)}
+            />
+            {basesVisualHits.length > shownBasesVisualHits.length ? (
+              <div style={{ marginBottom: '12px' }}>
+                <Button
+                  variant="subtle"
+                  size="sm"
+                  type="button"
+                  onClick={() => setVisualLimit(n => n + 24)}
+                >
+                  Show more figures &amp; pages ({shownBasesVisualHits.length} of {basesVisualHits.length})
+                </Button>
+              </div>
+            ) : null}
+          </>
         ) : null}
         {modalityFilter === 'visual' ? (
           basesVisualHits.length === 0 ? (
@@ -1013,7 +1034,7 @@ export function BasesViewPanel({
               }
             />
           ) : null
-        ) : rows.length === 0 ? (
+        ) : rows.length === 0 && basesVisualHits.length === 0 ? (
           <EmptyState
             title="No matching pages"
             message={

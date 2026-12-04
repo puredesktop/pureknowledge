@@ -62,7 +62,7 @@ const STOPWORDS = new Set([
   'to', 'was', 'were', 'what', 'when', 'where', 'which', 'who', 'with',
 ])
 
-const PROJECTION_DIMS = 96
+const PROJECTION_DIMS = 256
 
 function tokenize(text: string, dropStopwords = false): string[] {
   if (!text) return []
@@ -72,7 +72,8 @@ function tokenize(text: string, dropStopwords = false): string[] {
   let m: RegExpExecArray | null
   while ((m = re.exec(normalized)) !== null) {
     const tok = m[0]
-    if (!dropStopwords || (tok.length > 1 && !STOPWORDS.has(tok))) {
+    const isDigit = /^\d+$/.test(tok)
+    if (!dropStopwords || isDigit || (tok.length > 1 && !STOPWORDS.has(tok))) {
       raw.push(tok)
     }
   }
@@ -106,8 +107,10 @@ function quantizeProjection(text: string): { q: Int8Array; norm: number } {
   const add = (feat: string, w: number) => {
     const h1 = fnv1a(feat, 0x811c9dc5)
     const h2 = fnv1a(feat, 0x9e3779b1)
-    vec[h1 % PROJECTION_DIMS] += ((h1 & 1) === 0 ? 1 : -1) * w
-    vec[h2 % PROJECTION_DIMS] += ((h2 & 1) === 0 ? 1 : -1) * (w * 0.5)
+    const h3 = fnv1a(feat, 0x85ebca6b)
+    // Derive bucket index and sign from independent hashes so bucket parity never correlates with sign.
+    vec[h1 % PROJECTION_DIMS] += ((h2 & 1) === 0 ? 1 : -1) * w
+    vec[h2 % PROJECTION_DIMS] += ((h3 & 1) === 0 ? 1 : -1) * (w * 0.5)
   }
 
   for (let i = 0; i < tokens.length; i += 1) {
@@ -175,11 +178,42 @@ function isPdfTarget(value?: string): boolean {
   return /\.pdf(?:[#?].*)?$/i.test(value.trim())
 }
 
+interface CachedAssetFeatures {
+  readonly asset: ExtractedMultimodalAsset
+  readonly titleToks: string[]
+  readonly ctxToks: string[]
+  readonly titleFreq: Map<string, number>
+  readonly bodyFreq: Map<string, number>
+  readonly dl: number
+  readonly uniqueTerms: Set<string>
+  readonly projection: { q: Int8Array; norm: number }
+}
+
+const pageAssetsCache = new WeakMap<KnowledgePage, CachedAssetFeatures[]>()
+
+function stripInlineCodeSpans(line: string): string {
+  return line.replace(/`+[^`]*`+/g, ' ')
+}
+
+function isRenderablePreviewUrl(src: string): boolean {
+  const trimmed = src.trim()
+  if (/^data:image\/(?:png|jpeg|jpg|gif|webp);base64,/i.test(trimmed)) return true
+  if (/^https?:\/\//i.test(trimmed)) return true
+  return false
+}
+
 /**
  * Deterministically extract embedded Markdown figures (`![alt](src)`, `:::gallery`)
  * and attached PDF page citations (`page.links` & Markdown `.pdf` links) from a page.
  */
 export function extractPageMultimodalAssets(page: KnowledgePage): ExtractedMultimodalAsset[] {
+  return getCachedPageAssets(page).map(entry => entry.asset)
+}
+
+function getCachedPageAssets(page: KnowledgePage): CachedAssetFeatures[] {
+  const cached = pageAssetsCache.get(page)
+  if (cached) return cached
+
   const assets: ExtractedMultimodalAsset[] = []
   const lines = page.body.replace(/\r\n?/g, '\n').split('\n')
   let fenceChar: '`' | '~' | null = null
@@ -189,8 +223,9 @@ export function extractPageMultimodalAssets(page: KnowledgePage): ExtractedMulti
   let pdfIndex = 0
   const seenPdfRefs = new Set<string>()
 
-  const imageRe = /!\[((?:\\.|[^\]])*)\]\(([^)\s]+)(?:\s+["']([^"']*)["'])?\)/g
-  const pdfLinkRe = /(?<!!)\[([^\]]+)\]\(([^)\s]+\.pdf(?:#page=\d+)?)\)/gi
+  // Linear-time negated-class pattern (no ambiguous backslash backtracking); ignores escaped `\![`
+  const imageRe = /(?<!\\)!\[((?:[^\]\\]|\\.)*)\]\(([^)\s]+)(?:\s+["']([^"']*)["'])?\)/g
+  const pdfLinkRe = /(?<![\\!])\[([^\]]+)\]\(([^)\s]+\.pdf(?:#page=\d+)?)\)/gi
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!
@@ -213,6 +248,8 @@ export function extractPageMultimodalAssets(page: KnowledgePage): ExtractedMulti
       }
     }
     if (fenceChar) continue
+    // Skip indented Markdown code blocks (4+ leading spaces or tab)
+    if (/^(?: {4}|\t)/.test(line)) continue
 
     const headingMatch = /^#{1,6}\s+(.+)$/.exec(line.trim())
     if (headingMatch) {
@@ -220,16 +257,21 @@ export function extractPageMultimodalAssets(page: KnowledgePage): ExtractedMulti
       continue
     }
 
+    // Strip inline code spans so literal Markdown examples like `![alt](x.png)` are never indexed
+    const scanLine = stripInlineCodeSpans(line)
+
     // Embedded figures / images
     let imgMatch: RegExpExecArray | null
     imageRe.lastIndex = 0
-    while ((imgMatch = imageRe.exec(line)) !== null) {
+    while ((imgMatch = imageRe.exec(scanLine)) !== null) {
       const alt = (imgMatch[1] ?? '').replace(/\\([\\\]])/g, '$1').trim()
       const src = (imgMatch[2] ?? '').trim()
       const titleAttr = (imgMatch[3] ?? '').trim()
       if (!src) continue
 
-      const safePreview = isSafeUrl(src, 'img-src') ? src : undefined
+      // Only expose directly renderable safe raster data/http(s) URLs as <img src>;
+      // package-relative asset paths remain in assetRef and render a clean placeholder unless resolved by host.
+      const safePreview = isSafeUrl(src, 'img-src') && isRenderablePreviewUrl(src) ? src : undefined
       figureIndex += 1
       const caption = alt || titleAttr || `${page.title} visual ${figureIndex}`
       const figureLabel = extractFigureLabel(caption, figureIndex)
@@ -241,7 +283,7 @@ export function extractPageMultimodalAssets(page: KnowledgePage): ExtractedMulti
       assets.push({
         id: `${page.id}::figure::${figureIndex}`,
         pageId: page.id,
-        modality: caption.toLowerCase().startsWith('figure') || caption.toLowerCase().startsWith('fig.') ? 'figure' : 'figure',
+        modality: 'figure',
         figureLabel,
         caption,
         previewSrc: safePreview,
@@ -256,21 +298,24 @@ export function extractPageMultimodalAssets(page: KnowledgePage): ExtractedMulti
     // Inline Markdown PDF page links
     let pdfMatch: RegExpExecArray | null
     pdfLinkRe.lastIndex = 0
-    while ((pdfMatch = pdfLinkRe.exec(line)) !== null) {
+    while ((pdfMatch = pdfLinkRe.exec(scanLine)) !== null) {
       const label = (pdfMatch[1] ?? '').trim()
       const href = (pdfMatch[2] ?? '').trim()
-      if (!href || seenPdfRefs.has(href.toLowerCase())) continue
-      seenPdfRefs.add(href.toLowerCase())
-      pdfIndex += 1
+      if (!href) continue
       const pageNumber = parsePageNumberHint(`${label} ${href}`) ?? 1
-      const cleanLine = line.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/^[-\s*]+/, '').trim()
+      const baseTarget = href.replace(/#page=\d+$/i, '').toLowerCase()
+      const dedupKey = `${baseTarget}#page=${pageNumber}`
+      if (seenPdfRefs.has(dedupKey)) continue
+      seenPdfRefs.add(dedupKey)
+      pdfIndex += 1
+      const cleanLine = scanLine.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/^[-\s*]+/, '').trim()
       assets.push({
         id: `${page.id}::pdf::${pdfIndex}`,
         pageId: page.id,
         modality: 'pdf_page',
         figureLabel: `PDF p. ${pageNumber}`,
         caption: label || cleanLine || `${page.title} PDF attachment`,
-        assetRef: href,
+        assetRef: href.includes('#page=') ? href : `${href}#page=${pageNumber}`,
         pageNumber,
         heading: heading || undefined,
         contextText: [page.title, heading, label, cleanLine, href, `pdf page ${pageNumber}`, page.tags.join(' ')]
@@ -284,18 +329,19 @@ export function extractPageMultimodalAssets(page: KnowledgePage): ExtractedMulti
   for (const link of page.links ?? []) {
     const target = link.path || link.url || ''
     if (!isPdfTarget(target) && !isPdfTarget(link.title)) continue
-    const key = (target || link.title).toLowerCase()
-    if (seenPdfRefs.has(key)) continue
-    seenPdfRefs.add(key)
-    pdfIndex += 1
     const pageNumber = parsePageNumberHint(`${link.title} ${target}`) ?? 1
+    const baseTarget = (target || link.title).replace(/#page=\d+$/i, '').toLowerCase()
+    const dedupKey = `${baseTarget}#page=${pageNumber}`
+    if (seenPdfRefs.has(dedupKey)) continue
+    seenPdfRefs.add(dedupKey)
+    pdfIndex += 1
     assets.push({
       id: `${page.id}::pdf-link::${link.id || pdfIndex}`,
       pageId: page.id,
       modality: 'pdf_page',
       figureLabel: `PDF p. ${pageNumber}`,
       caption: link.title || target,
-      assetRef: target || link.title,
+      assetRef: target ? (target.includes('#page=') ? target : `${target}#page=${pageNumber}`) : link.title,
       pageNumber,
       contextText: [page.title, link.title, target, `pdf page ${pageNumber}`, page.tags.join(' ')]
         .filter(Boolean)
@@ -303,7 +349,35 @@ export function extractPageMultimodalAssets(page: KnowledgePage): ExtractedMulti
     })
   }
 
-  return assets
+  const features: CachedAssetFeatures[] = assets.map(asset => {
+    const titleToks = tokenize(`${asset.figureLabel} ${asset.caption}`, true)
+    const ctxToks = tokenize(asset.contextText, true)
+    const titleFreq = new Map<string, number>()
+    const bodyFreq = new Map<string, number>()
+    for (const t of titleToks) {
+      titleFreq.set(t, (titleFreq.get(t) ?? 0) + 1)
+      const st = lightStem(t)
+      if (st !== t) titleFreq.set(st, (titleFreq.get(st) ?? 0) + 0.8)
+    }
+    for (const t of ctxToks) {
+      bodyFreq.set(t, (bodyFreq.get(t) ?? 0) + 1)
+      const st = lightStem(t)
+      if (st !== t) bodyFreq.set(st, (bodyFreq.get(st) ?? 0) + 0.8)
+    }
+    return {
+      asset,
+      titleToks,
+      ctxToks,
+      titleFreq,
+      bodyFreq,
+      dl: Math.max(1, titleToks.length + ctxToks.length),
+      uniqueTerms: new Set([...titleToks, ...ctxToks, ...ctxToks.map(lightStem)]),
+      projection: quantizeProjection(asset.contextText),
+    }
+  })
+
+  pageAssetsCache.set(page, features)
+  return features
 }
 
 /** Count how many visual assets (figures & PDF pages) exist across a set of pages. */
@@ -380,20 +454,21 @@ export function searchKnowledgeMultimodal(
     }
   }
 
-  // 2. Multimodal visual hits (embedded figures + attached PDF pages)
+  // 2. Multimodal visual hits (embedded figures + attached PDF pages) using cached per-page features
   const visualHits: KnowledgeMultimodalHit[] = []
   if (modalityFilter !== 'notes') {
-    const allAssets: Array<{ asset: ExtractedMultimodalAsset; page: KnowledgePage }> = []
+    const allAssets: Array<{ cached: CachedAssetFeatures; page: KnowledgePage }> = []
     for (const page of eligiblePages) {
-      for (const asset of extractPageMultimodalAssets(page)) {
-        allAssets.push({ asset, page })
+      for (const cached of getCachedPageAssets(page)) {
+        allAssets.push({ cached, page })
       }
     }
 
     if (!trimmed) {
-      // When browsing with modalityFilter === 'visual' and no query text, list all visual assets cleanly.
+      // When browsing with modalityFilter === 'visual' and no query text, list all visual assets ordered by guidance tier.
       if (modalityFilter === 'visual') {
-        for (const { asset, page } of allAssets) {
+        for (const { cached, page } of allAssets) {
+          const { asset } = cached
           visualHits.push({
             id: asset.id,
             modality: asset.modality,
@@ -409,6 +484,9 @@ export function searchKnowledgeMultimodal(
             heading: asset.heading,
           })
         }
+        visualHits.sort(
+          (a, b) => guidancePriority(a.page) - guidancePriority(b.page) || a.id.localeCompare(b.id),
+        )
       }
     } else if (allAssets.length > 0) {
       const queryTerms = tokenize(trimmed, true)
@@ -416,18 +494,11 @@ export function searchKnowledgeMultimodal(
       const queryStems = new Set(uniqueQueryTerms.map(lightStem))
       const qProj = quantizeProjection(trimmed)
 
-      // Build mini BM25 stats across extracted visual assets
-      const assetTokens = allAssets.map(({ asset }) => {
-        const titleToks = tokenize(`${asset.figureLabel} ${asset.caption}`, true)
-        const ctxToks = tokenize(asset.contextText, true)
-        return { titleToks, ctxToks, dl: Math.max(1, titleToks.length + ctxToks.length) }
-      })
       const df = new Map<string, number>()
       let totalDl = 0
-      for (const doc of assetTokens) {
-        totalDl += doc.dl
-        const seen = new Set([...doc.titleToks, ...doc.ctxToks, ...doc.ctxToks.map(lightStem)])
-        for (const t of seen) df.set(t, (df.get(t) ?? 0) + 1)
+      for (const { cached } of allAssets) {
+        totalDl += cached.dl
+        for (const t of cached.uniqueTerms) df.set(t, (df.get(t) ?? 0) + 1)
       }
       const N = allAssets.length
       const avgdl = Math.max(1, totalDl / N)
@@ -439,23 +510,10 @@ export function searchKnowledgeMultimodal(
         semantic: number
       }> = []
 
-      for (let i = 0; i < allAssets.length; i += 1) {
-        const { asset, page } = allAssets[i]!
-        const doc = assetTokens[i]!
+      for (const { cached, page } of allAssets) {
+        const { asset, titleFreq, bodyFreq, dl, projection } = cached
         let bm25 = 0
-        const lengthNorm = 1.5 * (1 - 0.75 + 0.75 * (doc.dl / avgdl))
-        const titleFreq = new Map<string, number>()
-        const bodyFreq = new Map<string, number>()
-        for (const t of doc.titleToks) {
-          titleFreq.set(t, (titleFreq.get(t) ?? 0) + 1)
-          const st = lightStem(t)
-          if (st !== t) titleFreq.set(st, (titleFreq.get(st) ?? 0) + 0.8)
-        }
-        for (const t of doc.ctxToks) {
-          bodyFreq.set(t, (bodyFreq.get(t) ?? 0) + 1)
-          const st = lightStem(t)
-          if (st !== t) bodyFreq.set(st, (bodyFreq.get(st) ?? 0) + 0.8)
-        }
+        const lengthNorm = 1.5 * (1 - 0.75 + 0.75 * (dl / avgdl))
 
         for (const term of uniqueQueryTerms) {
           const st = lightStem(term)
@@ -477,10 +535,11 @@ export function searchKnowledgeMultimodal(
           bm25 += 0.65
         }
 
-        const assetProj = quantizeProjection(asset.contextText)
-        const semantic = quantizedCosine(qProj.q, qProj.norm, assetProj.q, assetProj.norm)
+        const semantic = quantizedCosine(qProj.q, qProj.norm, projection.q, projection.norm)
 
-        if (bm25 > 0 || semantic >= 0.24) {
+        // Require either a real lexical match or a high-confidence semantic match (>= 0.45 in 256d int8 space)
+        // so unrelated queries like "cryptocurrency" never pollute visual results.
+        if (bm25 > 0 || semantic >= 0.45) {
           scored.push({ asset, page, lexical: bm25, semantic })
         }
       }
@@ -490,7 +549,7 @@ export function searchKnowledgeMultimodal(
         .filter(s => s.lexical > 0)
         .sort((a, b) => b.lexical - a.lexical || a.asset.id.localeCompare(b.asset.id))
       const semRanked = [...scored]
-        .filter(s => s.semantic >= 0.1)
+        .filter(s => s.semantic >= 0.15)
         .sort((a, b) => b.semantic - a.semantic || a.asset.id.localeCompare(b.asset.id))
 
       const lexRankMap = new Map(lexRanked.map((s, idx) => [s.asset.id, idx + 1]))
@@ -506,7 +565,6 @@ export function searchKnowledgeMultimodal(
           id: s.asset.id,
           modality: s.asset.modality,
           page: s.page,
-          // Scale visual RRF score onto a comparable magnitude with page hits so figures surface cleanly
           score: rrf * 100 + s.lexical * 0.5 + Math.max(0, s.semantic) * 2,
           matchType,
           snippet: s.asset.caption,
@@ -518,7 +576,13 @@ export function searchKnowledgeMultimodal(
           heading: s.asset.heading,
         })
       }
-      visualHits.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
+      // Preserve guidance priority tier across all visual results before slicing
+      visualHits.sort(
+        (a, b) =>
+          guidancePriority(a.page) - guidancePriority(b.page) ||
+          b.score - a.score ||
+          a.id.localeCompare(b.id),
+      )
     }
   }
 

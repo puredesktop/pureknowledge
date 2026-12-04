@@ -1,6 +1,6 @@
 import { recordUserOperation } from './bridge/knowledgeOperations'
 import { GuidanceDetails, GuidanceSearchDetails, GuidanceStatusFilter } from './components/KnowledgeGuidance'
-import { guidanceFilterLabel, guidanceMetadata, type GuidanceFilter } from './lib/knowledgeGuidance'
+import { guidanceFilterLabel, guidanceMetadata, guidancePriority, type GuidanceFilter } from './lib/knowledgeGuidance'
 import { isPolicy, knowledgeStatus } from './lib/organisationKnowledge.mjs'
 import { MenuButtonDropdown } from '@purescience/platform-ui/components/common/dropdown/MenuButtonDropdown'
 import { CollectionImage } from '@purescience/platform-editor/extensions/collectionImage.ts'
@@ -2691,6 +2691,7 @@ export function KnowledgeWorkspace({
   // has read the question, a moment later, so typing never waits for it.
   const asked = query.trim()
   const [modalityFilter, setModalityFilter] = useState<KnowledgeModalityFilter>('all')
+  const [sidebarVisualLimit, setSidebarVisualLimit] = useState<number>(16)
   const [questionVector, setQuestionVector] = useState<{ query: string; vector: number[] } | null>(null)
   const { vector: vectorForQuestion } = meaning
   useEffect(() => {
@@ -2746,9 +2747,36 @@ export function KnowledgeWorkspace({
       tagFilter,
       modalityFilter: 'visual',
       meaningHits,
-      limit: 16,
+      limit: Math.max(sidebarVisualLimit, spacePages.length * 4, 100),
     })
-  }, [activeSpace, meaningHits, modalityFilter, query, statusFilter, store, tagFilter])
+  }, [activeSpace, meaningHits, modalityFilter, query, sidebarVisualLimit, spacePages.length, statusFilter, store, tagFilter])
+
+  const shownSidebarVisualHits = useMemo(
+    () => multimodalVisualHits.slice(0, sidebarVisualLimit),
+    [multimodalVisualHits, sidebarVisualLimit],
+  )
+
+  // Interleave sidebar search results strictly respecting parent page guidance priority
+  // so retired-page figures never rank ahead of current-guidance pages.
+  const unifiedSidebarSearchEntries = useMemo(() => {
+    const entries: Array<
+      | { kind: 'visual'; priority: number; order: number; hit: KnowledgeMultimodalHit }
+      | { kind: 'page'; priority: number; order: number; page: KnowledgePage }
+    > = []
+    shownSidebarVisualHits.forEach((hit, idx) => {
+      entries.push({ kind: 'visual', priority: guidancePriority(hit.page), order: idx, hit })
+    })
+    if (modalityFilter !== 'visual') {
+      visiblePages.forEach((page, idx) => {
+        entries.push({ kind: 'page', priority: guidancePriority(page), order: idx, page })
+      })
+    }
+    return entries.sort(
+      (a, b) =>
+        a.priority - b.priority ||
+        (a.kind === b.kind ? a.order - b.order : a.kind === 'visual' ? -1 : 1),
+    )
+  }, [modalityFilter, shownSidebarVisualHits, visiblePages])
 
   const wikiPages = useMemo(() => {
     if (!store || !activeSpace) return []
@@ -2835,15 +2863,49 @@ export function KnowledgeWorkspace({
   const jumpToMultimodalHit = useCallback(
     (hit: KnowledgeMultimodalHit) => {
       selectPage(hit.page.id)
-      const captionTarget = hit.caption?.trim().toLowerCase()
-      if (!captionTarget || typeof document === 'undefined') return
-      requestAnimationFrame(() => {
-        const imgs = Array.from(document.querySelectorAll<HTMLImageElement>('img[alt]'))
-        const match = imgs.find(img =>
-          (img.getAttribute('alt') ?? '').toLowerCase().includes(captionTarget.slice(0, 32)),
-        )
-        match?.scrollIntoView({ behavior: 'smooth', block: 'center' })
-      })
+      if (typeof document === 'undefined') return
+      const captionTarget = hit.caption?.trim().toLowerCase() ?? ''
+      const assetRefTarget = hit.assetRef?.trim().toLowerCase() ?? ''
+      const isPdf = hit.modality === 'pdf_page'
+      // Wait for async reader HTML mount and scope strictly to the main reading pane (never sidebar thumbnails)
+      window.setTimeout(() => {
+        requestAnimationFrame(() => {
+          const readerScope =
+            document.querySelector('main') ??
+            document.querySelector('article') ??
+            document.body
+          if (!readerScope) return
+          if (isPdf) {
+            const links = Array.from(readerScope.querySelectorAll<HTMLElement>('a, button, li, div'))
+            const pdfMatch = links.find(el => {
+              if (el.closest('[data-chrome="sidebar"]')) return false
+              const text = (el.textContent ?? '').toLowerCase()
+              const href = (el.getAttribute('href') ?? '').toLowerCase()
+              return (
+                (assetRefTarget && (href.includes(assetRefTarget) || text.includes(assetRefTarget))) ||
+                (captionTarget && text.includes(captionTarget.slice(0, 32)))
+              )
+            })
+            pdfMatch?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+            return
+          }
+          const imgs = Array.from(readerScope.querySelectorAll<HTMLImageElement>('img')).filter(
+            img => !img.closest('[data-chrome="sidebar"]'),
+          )
+          const imgMatch =
+            imgs.find(
+              img =>
+                assetRefTarget &&
+                (img.getAttribute('data-writer-asset-src') ?? '').toLowerCase() === assetRefTarget,
+            ) ??
+            imgs.find(
+              img =>
+                captionTarget &&
+                (img.getAttribute('alt') ?? '').toLowerCase().includes(captionTarget.slice(0, 32)),
+            )
+          imgMatch?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        })
+      }, 120)
     },
     [selectPage],
   )
@@ -3817,38 +3879,43 @@ export function KnowledgeWorkspace({
             </StyledSmallComposer>
           ) : null}
           {query.trim() || statusFilter !== 'all' || tagFilter !== null || modalityFilter === 'visual' ? (
-            (modalityFilter === 'visual' ? multimodalVisualHits.length > 0 : visiblePages.length > 0 || multimodalVisualHits.length > 0) ? (
+            unifiedSidebarSearchEntries.length > 0 ? (
               <>
-                {multimodalVisualHits.length > 0 ? (
-                  <StyledTreeItem key="__multimodal-visual-group">
-                    <div
-                      data-testid="pk-multimodal-results"
-                      style={{ display: 'flex', flexDirection: 'column', gap: '6px', padding: '4px 0 8px' }}
-                    >
-                      {multimodalVisualHits.map(hit => (
+                {unifiedSidebarSearchEntries.map(entry =>
+                  entry.kind === 'visual' ? (
+                    <StyledTreeItem key={entry.hit.id}>
+                      <div data-testid="pk-multimodal-results" style={{ padding: '3px 0' }}>
                         <MultimodalFigureCard
-                          key={hit.id}
-                          hit={hit}
-                          active={activePage?.id === hit.page.id}
+                          hit={entry.hit}
+                          active={activePage?.id === entry.hit.page.id}
                           onSelect={jumpToMultimodalHit}
                         />
-                      ))}
-                    </div>
+                      </div>
+                    </StyledTreeItem>
+                  ) : (
+                    <StyledTreeItem key={entry.page.id}>
+                      <StyledSearchResult type="button" {...agentRefs(entry.page)} aria-current={activePage?.id === entry.page.id ? 'page' : undefined} onClick={() => selectPage(entry.page.id)}>
+                        <span>{entry.page.title}</span>
+                        <GuidanceSearchDetails page={entry.page} store={store} />
+                        {meaningHits?.get(entry.page.id)?.matched === 'meaning' ? (
+                          <StyledMeaningMatch>
+                            <b>Close in meaning</b> {meaningHits.get(entry.page.id)?.snippet}
+                          </StyledMeaningMatch>
+                        ) : null}
+                      </StyledSearchResult>
+                    </StyledTreeItem>
+                  ),
+                )}
+                {multimodalVisualHits.length > shownSidebarVisualHits.length ? (
+                  <StyledTreeItem key="__multimodal-load-more">
+                    <StyledExplorerButton
+                      type="button"
+                      onClick={() => setSidebarVisualLimit(n => n + 16)}
+                    >
+                      Show more figures &amp; pages ({shownSidebarVisualHits.length} of {multimodalVisualHits.length})
+                    </StyledExplorerButton>
                   </StyledTreeItem>
                 ) : null}
-                {modalityFilter !== 'visual' ? visiblePages.map(result => (
-                  <StyledTreeItem key={result.id}>
-                    <StyledSearchResult type="button" {...agentRefs(result)} aria-current={activePage?.id === result.id ? 'page' : undefined} onClick={() => selectPage(result.id)}>
-                      <span>{result.title}</span>
-                      <GuidanceSearchDetails page={result} store={store} />
-                      {meaningHits?.get(result.id)?.matched === 'meaning' ? (
-                        <StyledMeaningMatch>
-                          <b>Close in meaning</b> {meaningHits.get(result.id)?.snippet}
-                        </StyledMeaningMatch>
-                      ) : null}
-                    </StyledSearchResult>
-                  </StyledTreeItem>
-                )) : null}
               </>
             ) : <StyledSubtle role="status">No {modalityFilter === 'visual' ? 'figures or PDF pages' : 'pages'} match{query.trim() ? ` “${query.trim()}”` : ''}{tagFilter ? ` #${tagFilter}` : ''} ({guidanceFilterLabel(statusFilter)}).</StyledSubtle>
           ) : <>

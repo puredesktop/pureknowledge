@@ -75,4 +75,39 @@ describe('knowledgeMultimodal — PureKnowledge multimodal extraction & unified 
     })
     expect(browseVisual).toHaveLength(5)
   })
+
+  it('prevents unrelated hash collisions, deduplicates distinct PDF pages, retains single-digit numbers, and ignores inline code examples', () => {
+    const store = createStandaloneDemoStore()
+
+    // Unrelated queries must not return false visual hits via hash parity collisions
+    expect(
+      searchKnowledgeMultimodal(store, 'cryptocurrency', {
+        spaceId: store.activeSpaceId,
+        modalityFilter: 'visual',
+      }),
+    ).toHaveLength(0)
+
+    // Single-digit figure/page numbers remain searchable
+    const page3Hits = searchKnowledgeMultimodal(store, '3', {
+      spaceId: store.activeSpaceId,
+      modalityFilter: 'visual',
+    })
+    expect(page3Hits.some(h => h.pageNumber === 3 || h.figureLabel === 'Figure 3')).toBe(true)
+
+    // Distinct PDF pages on the same target file are kept separate, and inline code/indented code examples are ignored
+    const basePage = store.pages[0]!
+    const multiPdfPage = {
+      ...basePage,
+      id: 'multi-pdf',
+      links: [],
+      body: [
+        'See [manual page 2](docs/manual.pdf) and [manual page 8](docs/manual.pdf).',
+        'Do not index inline code `![fake](assets/fake.png)` or escaped \\![esc](assets/esc.png).',
+        '    ![indented](assets/indented.png)',
+      ].join('\n'),
+    }
+    const assets = extractPageMultimodalAssets(multiPdfPage)
+    expect(assets.filter(a => a.modality === 'pdf_page').map(a => a.pageNumber)).toEqual([2, 8])
+    expect(assets.filter(a => a.modality === 'figure')).toHaveLength(0)
+  })
 })
