@@ -1,6 +1,6 @@
 import { recordUserOperation } from './bridge/knowledgeOperations'
 import { GuidanceDetails, GuidanceSearchDetails, GuidanceStatusFilter } from './components/KnowledgeGuidance'
-import { guidanceFilterLabel, guidanceMetadata, type GuidanceFilter } from './lib/knowledgeGuidance'
+import { guidanceFilterLabel, guidanceMetadata, guidancePriority, type GuidanceFilter } from './lib/knowledgeGuidance'
 import { isPolicy, knowledgeStatus } from './lib/organisationKnowledge.mjs'
 import { MenuButtonDropdown } from '@purescience/platform-ui/components/common/dropdown/MenuButtonDropdown'
 import { CollectionImage } from '@purescience/platform-editor/extensions/collectionImage.ts'
@@ -113,7 +113,17 @@ import { keepKnowledgeVersion, keptPageTitle } from './lib/knowledgeSaveMerge'
 import { useKnowledgeAgentTools } from './hooks/useKnowledgeAgentTools'
 import { useKnowledgeMeaning } from './hooks/useKnowledgeMeaning'
 import { MeaningSearchLine } from './components/MeaningSearchLine'
+import {
+  ModalityFilterChips,
+  MultimodalFigureCard,
+} from './components/MultimodalSearchBar'
 import { MEANING_MIN_QUERY, rankKnowledgeWithMeaning, type KnowledgeMeaningHit } from './lib/knowledgeMeaning'
+import {
+  countMultimodalAssets,
+  searchKnowledgeMultimodal,
+  type KnowledgeModalityFilter,
+  type KnowledgeMultimodalHit,
+} from './lib/knowledgeMultimodal'
 import {
   useKnowledgeWorkspace,
   type KnowledgeStoreUpdate,
@@ -2680,6 +2690,8 @@ export function KnowledgeWorkspace({
   // The search box and the searchKnowledge tool share one ranking. Words answer at once; meaning joins when the model
   // has read the question, a moment later, so typing never waits for it.
   const asked = query.trim()
+  const [modalityFilter, setModalityFilter] = useState<KnowledgeModalityFilter>('all')
+  const [sidebarVisualLimit, setSidebarVisualLimit] = useState<number>(16)
   const [questionVector, setQuestionVector] = useState<{ query: string; vector: number[] } | null>(null)
   const { vector: vectorForQuestion } = meaning
   useEffect(() => {
@@ -2720,6 +2732,51 @@ export function KnowledgeWorkspace({
         (!tagFilter || page.tags.includes(tagFilter)),
     )
   }, [activeSpace, meaningHits, query, statusFilter, store, tagFilter])
+
+  const spaceVisualStats = useMemo(
+    () => countMultimodalAssets(spacePages),
+    [spacePages],
+  )
+
+  const multimodalVisualHits = useMemo<KnowledgeMultimodalHit[]>(() => {
+    if (!store || !activeSpace || modalityFilter === 'notes') return []
+    if (!query.trim() && modalityFilter !== 'visual') return []
+    return searchKnowledgeMultimodal(store, query, {
+      spaceId: activeSpace.id,
+      statusFilter,
+      tagFilter,
+      modalityFilter: 'visual',
+      meaningHits,
+      limit: Math.max(sidebarVisualLimit, spacePages.length * 4, 100),
+    })
+  }, [activeSpace, meaningHits, modalityFilter, query, sidebarVisualLimit, spacePages.length, statusFilter, store, tagFilter])
+
+  const shownSidebarVisualHits = useMemo(
+    () => multimodalVisualHits.slice(0, sidebarVisualLimit),
+    [multimodalVisualHits, sidebarVisualLimit],
+  )
+
+  // Interleave sidebar search results strictly respecting parent page guidance priority
+  // so retired-page figures never rank ahead of current-guidance pages.
+  const unifiedSidebarSearchEntries = useMemo(() => {
+    const entries: Array<
+      | { kind: 'visual'; priority: number; order: number; hit: KnowledgeMultimodalHit }
+      | { kind: 'page'; priority: number; order: number; page: KnowledgePage }
+    > = []
+    shownSidebarVisualHits.forEach((hit, idx) => {
+      entries.push({ kind: 'visual', priority: guidancePriority(hit.page), order: idx, hit })
+    })
+    if (modalityFilter !== 'visual') {
+      visiblePages.forEach((page, idx) => {
+        entries.push({ kind: 'page', priority: guidancePriority(page), order: idx, page })
+      })
+    }
+    return entries.sort(
+      (a, b) =>
+        a.priority - b.priority ||
+        (a.kind === b.kind ? a.order - b.order : a.kind === 'visual' ? -1 : 1),
+    )
+  }, [modalityFilter, shownSidebarVisualHits, visiblePages])
 
   const wikiPages = useMemo(() => {
     if (!store || !activeSpace) return []
@@ -2801,6 +2858,57 @@ export function KnowledgeWorkspace({
       })
     },
     [mutate, store],
+  )
+
+  const jumpToMultimodalHit = useCallback(
+    (hit: KnowledgeMultimodalHit) => {
+      selectPage(hit.page.id)
+      if (typeof document === 'undefined') return
+      const captionTarget = hit.caption?.trim().toLowerCase() ?? ''
+      const assetRefTarget = hit.assetRef?.trim().toLowerCase() ?? ''
+      const isPdf = hit.modality === 'pdf_page'
+      // Wait for async reader HTML mount and scope strictly to the main reading pane (never sidebar thumbnails)
+      window.setTimeout(() => {
+        requestAnimationFrame(() => {
+          const readerScope =
+            document.querySelector('main') ??
+            document.querySelector('article') ??
+            document.body
+          if (!readerScope) return
+          if (isPdf) {
+            // Target actual anchor or leaf linked-resource items only (never a wrapping body div)
+            const leaves = Array.from(readerScope.querySelectorAll<HTMLElement>('a[href], li, button'))
+            const pdfMatch = leaves.find(el => {
+              if (el.closest('[data-chrome="sidebar"]')) return false
+              const text = (el.textContent ?? '').toLowerCase()
+              const href = (el.getAttribute('href') ?? '').toLowerCase()
+              return (
+                (assetRefTarget && (href.includes(assetRefTarget) || text.includes(assetRefTarget))) ||
+                (captionTarget && text.includes(captionTarget.slice(0, 32)))
+              )
+            })
+            pdfMatch?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+            return
+          }
+          const imgs = Array.from(readerScope.querySelectorAll<HTMLImageElement>('img')).filter(
+            img => !img.closest('[data-chrome="sidebar"]'),
+          )
+          const imgMatch =
+            imgs.find(
+              img =>
+                assetRefTarget &&
+                (img.getAttribute('data-writer-asset-src') ?? '').toLowerCase() === assetRefTarget,
+            ) ??
+            imgs.find(
+              img =>
+                captionTarget &&
+                (img.getAttribute('alt') ?? '').toLowerCase().includes(captionTarget.slice(0, 32)),
+            )
+          imgMatch?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        })
+      }, 120)
+    },
+    [selectPage],
   )
 
   const canGoBack = useMemo(() => {
@@ -3661,6 +3769,12 @@ export function KnowledgeWorkspace({
             onClear={() => setQuery('')}
           />
           <GuidanceStatusFilter value={statusFilter} onChange={setStatusFilter} />
+          <ModalityFilterChips
+            value={modalityFilter}
+            onChange={setModalityFilter}
+            visualCount={spaceVisualStats.total}
+            compact
+          />
           {allSpaceTags.length > 0 ? (
             <StyledTagFilterRow aria-label="Filter by tag">
               {(() => {
@@ -3765,19 +3879,47 @@ export function KnowledgeWorkspace({
               </Button>
             </StyledSmallComposer>
           ) : null}
-          {query.trim() || statusFilter !== 'all' || tagFilter !== null ? visiblePages.length ? visiblePages.map(result => (
-            <StyledTreeItem key={result.id}>
-              <StyledSearchResult type="button" {...agentRefs(result)} aria-current={activePage?.id === result.id ? 'page' : undefined} onClick={() => selectPage(result.id)}>
-                <span>{result.title}</span>
-                <GuidanceSearchDetails page={result} store={store} />
-                {meaningHits?.get(result.id)?.matched === 'meaning' ? (
-                  <StyledMeaningMatch>
-                    <b>Close in meaning</b> {meaningHits.get(result.id)?.snippet}
-                  </StyledMeaningMatch>
+          {query.trim() || statusFilter !== 'all' || tagFilter !== null || modalityFilter === 'visual' ? (
+            unifiedSidebarSearchEntries.length > 0 ? (
+              <>
+                {unifiedSidebarSearchEntries.map(entry =>
+                  entry.kind === 'visual' ? (
+                    <StyledTreeItem key={entry.hit.id}>
+                      <div data-testid="pk-multimodal-results" style={{ padding: '3px 0' }}>
+                        <MultimodalFigureCard
+                          hit={entry.hit}
+                          active={activePage?.id === entry.hit.page.id}
+                          onSelect={jumpToMultimodalHit}
+                        />
+                      </div>
+                    </StyledTreeItem>
+                  ) : (
+                    <StyledTreeItem key={entry.page.id}>
+                      <StyledSearchResult type="button" {...agentRefs(entry.page)} aria-current={activePage?.id === entry.page.id ? 'page' : undefined} onClick={() => selectPage(entry.page.id)}>
+                        <span>{entry.page.title}</span>
+                        <GuidanceSearchDetails page={entry.page} store={store} />
+                        {meaningHits?.get(entry.page.id)?.matched === 'meaning' ? (
+                          <StyledMeaningMatch>
+                            <b>Close in meaning</b> {meaningHits.get(entry.page.id)?.snippet}
+                          </StyledMeaningMatch>
+                        ) : null}
+                      </StyledSearchResult>
+                    </StyledTreeItem>
+                  ),
+                )}
+                {multimodalVisualHits.length > shownSidebarVisualHits.length ? (
+                  <StyledTreeItem key="__multimodal-load-more">
+                    <StyledExplorerButton
+                      type="button"
+                      onClick={() => setSidebarVisualLimit(n => n + 16)}
+                    >
+                      Show more figures &amp; pages ({shownSidebarVisualHits.length} of {multimodalVisualHits.length})
+                    </StyledExplorerButton>
+                  </StyledTreeItem>
                 ) : null}
-              </StyledSearchResult>
-            </StyledTreeItem>
-          )) : <StyledSubtle role="status">No pages match{query.trim() ? ` “${query.trim()}”` : ''}{tagFilter ? ` #${tagFilter}` : ''} ({guidanceFilterLabel(statusFilter)}).</StyledSubtle> : <>
+              </>
+            ) : <StyledSubtle role="status">No {modalityFilter === 'visual' ? 'figures or PDF pages' : 'pages'} match{query.trim() ? ` “${query.trim()}”` : ''}{tagFilter ? ` #${tagFilter}` : ''} ({guidanceFilterLabel(statusFilter)}).</StyledSubtle>
+          ) : <>
           {(() => {
             const rootPage = activeSpace.rootPageId
               ? store.pages.find(

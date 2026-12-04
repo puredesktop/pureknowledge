@@ -28,10 +28,21 @@ import {
   formatPropertyValue,
   groupBasesByStatus,
   queryBasesPages,
+  resolvePageStatus,
   type BasesSortDirection,
   type BasesSortField,
   type BasesViewMode,
 } from '../lib/knowledgeBases'
+import {
+  countMultimodalAssets,
+  searchKnowledgeMultimodal,
+  type KnowledgeModalityFilter,
+  type KnowledgeMultimodalHit,
+} from '../lib/knowledgeMultimodal'
+import {
+  BasesMultimodalVisualStrip,
+  ModalityFilterChips,
+} from './MultimodalSearchBar'
 import {
   fieldLook,
   pressable,
@@ -692,6 +703,8 @@ export function BasesViewPanel({
   const [statusFilter, setStatusFilter] = useState<KnowledgePageStatus | 'all'>('all')
   const [kindFilter, setKindFilter] = useState<KnowledgePageKind | 'all'>('all')
   const [tagFilter, setTagFilter] = useState<string>('all')
+  const [modalityFilter, setModalityFilter] = useState<KnowledgeModalityFilter>('all')
+  const [visualLimit, setVisualLimit] = useState<number>(24)
   const [sortField, setSortField] = useState<BasesSortField>('updatedAt')
   const [sortDirection, setSortDirection] = useState<BasesSortDirection>('desc')
   const [draggedPageId, setDraggedPageId] = useState<string | null>(null)
@@ -728,11 +741,46 @@ export function BasesViewPanel({
 
   const kanbanGroups = useMemo(() => groupBasesByStatus(rows), [rows])
 
+  const visualAssetStats = useMemo(() => countMultimodalAssets(pages), [pages])
+
+  const basesVisualHits = useMemo<KnowledgeMultimodalHit[]>(() => {
+    if (modalityFilter === 'notes') return []
+    if (!query.trim() && modalityFilter !== 'visual') return []
+    const scopedPages = pages.filter(
+      page =>
+        (statusFilter === 'all' || resolvePageStatus(page) === statusFilter) &&
+        (kindFilter === 'all' || page.kind === kindFilter) &&
+        (tagFilter === 'all' || page.tags.includes(tagFilter)),
+    )
+    return searchKnowledgeMultimodal(
+      {
+        schemaVersion: 1,
+        spaces: [activeSpace],
+        pages: scopedPages,
+        activity: [],
+        activeSpaceId: activeSpace.id,
+        activePageId: null,
+      },
+      query,
+      {
+        spaceId: activeSpace.id,
+        modalityFilter: 'visual',
+        limit: Math.max(visualLimit, scopedPages.length * 4, 100),
+      },
+    )
+  }, [activeSpace, kindFilter, modalityFilter, pages, query, statusFilter, tagFilter, visualLimit])
+
+  const shownBasesVisualHits = useMemo(
+    () => basesVisualHits.slice(0, visualLimit),
+    [basesVisualHits, visualLimit],
+  )
+
   const hasFilters = Boolean(
     query.trim() ||
       statusFilter !== 'all' ||
       kindFilter !== 'all' ||
-      tagFilter !== 'all',
+      tagFilter !== 'all' ||
+      modalityFilter !== 'all',
   )
 
   const resetFilters = (): void => {
@@ -740,6 +788,7 @@ export function BasesViewPanel({
     setStatusFilter('all')
     setKindFilter('all')
     setTagFilter('all')
+    setModalityFilter('all')
   }
 
   const displayTitle = (page: KnowledgePage): string =>
@@ -850,10 +899,15 @@ export function BasesViewPanel({
         <StyledFilterInput
           type="search"
           aria-label="Filter pages in Bases"
-          placeholder="Filter by title, tag, owner, or property…"
+          placeholder="Filter pages, figures, PDF pages, tags, or properties…"
           value={query}
           data-testid="bases-filter-query"
           onChange={event => setQuery(event.target.value)}
+        />
+        <ModalityFilterChips
+          value={modalityFilter}
+          onChange={setModalityFilter}
+          visualCount={visualAssetStats.total}
         />
         <StyledFilterSelect
           aria-label="Filter by status"
@@ -945,7 +999,42 @@ export function BasesViewPanel({
       </StyledFilterBar>
 
       <StyledBasesContent>
-        {rows.length === 0 ? (
+        {shownBasesVisualHits.length > 0 ? (
+          <>
+            <BasesMultimodalVisualStrip
+              hits={shownBasesVisualHits}
+              onSelect={hit => onOpenPage(hit.page.id)}
+            />
+            {basesVisualHits.length > shownBasesVisualHits.length ? (
+              <div style={{ marginBottom: '12px' }}>
+                <Button
+                  variant="subtle"
+                  size="sm"
+                  type="button"
+                  onClick={() => setVisualLimit(n => n + 24)}
+                >
+                  Show more figures &amp; pages ({shownBasesVisualHits.length} of {basesVisualHits.length})
+                </Button>
+              </div>
+            ) : null}
+          </>
+        ) : null}
+        {modalityFilter === 'visual' ? (
+          basesVisualHits.length === 0 ? (
+            <EmptyState
+              title="No figures or PDF pages match these filters"
+              message="Clear or widen your search query to browse all embedded figures and attached PDF pages in this space."
+              action={
+                hasFilters
+                  ? {
+                      label: 'Reset filters',
+                      onClick: resetFilters,
+                    }
+                  : undefined
+              }
+            />
+          ) : null
+        ) : rows.length === 0 && basesVisualHits.length === 0 ? (
           <EmptyState
             title="No matching pages"
             message={
