@@ -2876,8 +2876,9 @@ export function KnowledgeWorkspace({
             document.body
           if (!readerScope) return
           if (isPdf) {
-            const links = Array.from(readerScope.querySelectorAll<HTMLElement>('a, button, li, div'))
-            const pdfMatch = links.find(el => {
+            // Target actual anchor or leaf linked-resource items only (never a wrapping body div)
+            const leaves = Array.from(readerScope.querySelectorAll<HTMLElement>('a[href], li, button'))
+            const pdfMatch = leaves.find(el => {
               if (el.closest('[data-chrome="sidebar"]')) return false
               const text = (el.textContent ?? '').toLowerCase()
               const href = (el.getAttribute('href') ?? '').toLowerCase()

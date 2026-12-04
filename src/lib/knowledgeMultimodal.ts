@@ -108,9 +108,11 @@ function quantizeProjection(text: string): { q: Int8Array; norm: number } {
     const h1 = fnv1a(feat, 0x811c9dc5)
     const h2 = fnv1a(feat, 0x9e3779b1)
     const h3 = fnv1a(feat, 0x85ebca6b)
-    // Derive bucket index and sign from independent hashes so bucket parity never correlates with sign.
-    vec[h1 % PROJECTION_DIMS] += ((h2 & 1) === 0 ? 1 : -1) * w
-    vec[h2 % PROJECTION_DIMS] += ((h3 & 1) === 0 ? 1 : -1) * (w * 0.5)
+    // Mix high bits for sign independently of low-bit bucket parity so collisions cancel in expectation
+    const sign1 = ((h2 >>> 13) & 1) === 0 ? 1 : -1
+    const sign2 = ((h3 >>> 17) & 1) === 0 ? 1 : -1
+    vec[h1 % PROJECTION_DIMS] += sign1 * w
+    vec[h2 % PROJECTION_DIMS] += sign2 * (w * 0.5)
   }
 
   for (let i = 0; i < tokens.length; i += 1) {
@@ -197,9 +199,9 @@ function stripInlineCodeSpans(line: string): string {
 
 function isRenderablePreviewUrl(src: string): boolean {
   const trimmed = src.trim()
-  if (/^data:image\/(?:png|jpeg|jpg|gif|webp);base64,/i.test(trimmed)) return true
-  if (/^https?:\/\//i.test(trimmed)) return true
-  return false
+  // Only render safe local inline raster data URLs passively in search cards;
+  // never passively fetch remote http(s) images during search browsing.
+  return /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,/i.test(trimmed)
 }
 
 /**
@@ -303,7 +305,7 @@ function getCachedPageAssets(page: KnowledgePage): CachedAssetFeatures[] {
       const href = (pdfMatch[2] ?? '').trim()
       if (!href) continue
       const pageNumber = parsePageNumberHint(`${label} ${href}`) ?? 1
-      const baseTarget = href.replace(/#page=\d+$/i, '').toLowerCase()
+      const baseTarget = href.replace(/#page=\d+$/i, '')
       const dedupKey = `${baseTarget}#page=${pageNumber}`
       if (seenPdfRefs.has(dedupKey)) continue
       seenPdfRefs.add(dedupKey)
@@ -330,7 +332,7 @@ function getCachedPageAssets(page: KnowledgePage): CachedAssetFeatures[] {
     const target = link.path || link.url || ''
     if (!isPdfTarget(target) && !isPdfTarget(link.title)) continue
     const pageNumber = parsePageNumberHint(`${link.title} ${target}`) ?? 1
-    const baseTarget = (target || link.title).replace(/#page=\d+$/i, '').toLowerCase()
+    const baseTarget = (target || link.title).replace(/#page=\d+$/i, '')
     const dedupKey = `${baseTarget}#page=${pageNumber}`
     if (seenPdfRefs.has(dedupKey)) continue
     seenPdfRefs.add(dedupKey)
@@ -527,11 +529,19 @@ export function searchKnowledgeMultimodal(
           bm25 += idf * ((tf * 2.5) / (tf + lengthNorm))
         }
 
-        // Also boost direct modality keyword queries ("figure", "chart", "pdf", "diagram", "page")
-        if (
+        // Only let modality words qualify on their own when the query is modality-only;
+        // for mixed queries (e.g. "spectrometer pdf"), boost only items that also matched content terms!
+        const MODALITY_STEMS = new Set(['pdf', 'page', 'figur', 'chart', 'diagram', 'plot', 'imag'])
+        const contentStems = [...queryStems].filter(st => !MODALITY_STEMS.has(st))
+        const modalityMatches =
           (asset.modality === 'pdf_page' && (queryStems.has('pdf') || queryStems.has('page'))) ||
-          (asset.modality === 'figure' && (queryStems.has('figur') || queryStems.has('chart') || queryStems.has('diagram') || queryStems.has('plot') || queryStems.has('imag')))
-        ) {
+          (asset.modality === 'figure' &&
+            (queryStems.has('figur') ||
+              queryStems.has('chart') ||
+              queryStems.has('diagram') ||
+              queryStems.has('plot') ||
+              queryStems.has('imag')))
+        if (modalityMatches && (contentStems.length === 0 || bm25 > 0)) {
           bm25 += 0.65
         }
 
